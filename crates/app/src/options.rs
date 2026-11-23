@@ -459,7 +459,7 @@ impl OptionsDialog {
             // turned off. The browsers' group below starts a row lower for it.
             (
                 172.0,
-                &mut s.confirm_delete,
+                &mut s.confirm_delete_selected,
                 crate::i18n::mark("Confirm before deleting downloads"),
             ),
             // MDM's (#63): Minimize hides the main window and progress windows in the tray too.
@@ -1120,6 +1120,13 @@ impl OptionsDialog {
             "Edit...",
             ButtonKind::Disabled,
             false,
+        );
+        winui::checkbox_light(
+            ui,
+            o + vec2(24.0, 462.0),
+            &mut s.confirm_delete_completed,
+            "Confirm before deleting completed downloads",
+            true,
         );
     }
 

@@ -250,7 +250,7 @@ fn prepare(job: &Job, shared: Arc<Mutex<Shared>>, ctx: egui::Context) {
             return;
         };
         let Ok(http) = reqwest::Client::builder()
-            .user_agent(concat!("MisterDownloadManager/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("MisterDownloadManager/", env!("MDM_VERSION")))
             .timeout(Duration::from_secs(120))
             .build()
         else {

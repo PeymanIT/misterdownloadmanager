@@ -82,10 +82,13 @@ pub struct Settings {
     /// List right-click → On Double click: Open (true) or Properties (IDM default).
     pub double_click_open: bool,
     /// Ask before deleting downloads ("Don't show this dialog again" clears it).
-    pub confirm_delete: bool,
+    // A fresh key restores confirmation for profiles that saved the old shared preference.
+    pub confirm_delete_selected: bool,
     /// The confirmation's "Also delete the files from disk", as last answered (IDM keeps it):
     /// its first state next time, and what happens when it no longer asks.
     pub delete_files_too: bool,
+    pub confirm_delete_completed: bool,
+    pub delete_completed_files_too: bool,
     /// Categories pane frame width (IDM: 143, frame x 6..149); dragged with the splitter.
     pub categories_width: u32,
     /// The main window as last left: position and size (x, y, width, height, in points at 100 %
@@ -356,8 +359,10 @@ impl Default for Settings {
             many_connections: false,
             show_complete: true,
             double_click_open: false,
-            confirm_delete: true,
+            confirm_delete_selected: true,
             delete_files_too: false,
+            confirm_delete_completed: true,
+            delete_completed_files_too: false,
             categories_width: 143,
             window: None,
             window_maximized: false,
@@ -1328,5 +1333,39 @@ pub(crate) mod sealed {
                 serde_json::from_value(serde_json::json!({ "close_to_tray": false })).unwrap();
             assert!(!s.close_to_tray);
         }
+    }
+}
+
+#[cfg(test)]
+mod delete_confirmation_tests {
+    use super::Settings;
+
+    #[test]
+    fn completed_suppression_leaves_selected_confirmation_on_in_old_profiles() {
+        let settings: Settings = serde_json::from_str(
+            r#"{"confirm_delete":false,"confirm_delete_completed":false,"delete_files_too":true}"#,
+        )
+        .unwrap();
+        assert!(settings.confirm_delete_selected);
+        assert!(!settings.confirm_delete_completed);
+        assert!(settings.delete_files_too);
+        assert!(!settings.delete_completed_files_too);
+    }
+
+    #[test]
+    fn selected_suppression_and_disk_choices_stay_independent_after_saving() {
+        let settings = Settings {
+            confirm_delete_selected: false,
+            confirm_delete_completed: true,
+            delete_files_too: true,
+            delete_completed_files_too: false,
+            ..Settings::default()
+        };
+        let saved = serde_json::to_vec(&settings).unwrap();
+        let restored: Settings = serde_json::from_slice(&saved).unwrap();
+        assert!(!restored.confirm_delete_selected);
+        assert!(restored.confirm_delete_completed);
+        assert!(restored.delete_files_too);
+        assert!(!restored.delete_completed_files_too);
     }
 }

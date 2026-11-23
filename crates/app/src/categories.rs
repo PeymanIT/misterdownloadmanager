@@ -23,6 +23,7 @@ pub struct CategoryEdit {
     pub target: Target,
     pub name: String,
     pub types: String,
+    pub sites: String,
     /// The folder typed (empty: the default one).
     pub folder: String,
 }
@@ -31,6 +32,8 @@ pub struct CategoryDialog {
     target: Target,
     name: String,
     types: String,
+    sites: String,
+    limit_sites: bool,
     folder: String,
     /// Name has been given the focus (once, when the dialog opens).
     focused: bool,
@@ -42,6 +45,8 @@ impl CategoryDialog {
             target: Target::New,
             name: String::new(),
             types: String::new(),
+            sites: String::new(),
+            limit_sites: false,
             folder: String::new(),
             focused: false,
         }
@@ -49,6 +54,7 @@ impl CategoryDialog {
 
     /// Edit `cat`, whose folder is `folder` now.
     pub fn edit(cat: Category, folder: &Path) -> Self {
+        let sites = cat.sites_text();
         CategoryDialog {
             target: Target::Edit(cat),
             // A built-in category's name as the interface writes it (a name the user gave stays
@@ -60,6 +66,8 @@ impl CategoryDialog {
                     .unwrap_or_default(),
                 c => c.types_text(),
             },
+            limit_sites: !sites.is_empty(),
+            sites,
             folder: folder.display().to_string(),
             focused: false,
         }
@@ -81,7 +89,7 @@ impl CategoryDialog {
             ctx,
             "category-edit",
             title,
-            [420.0, 196.0],
+            [420.0, if built_in { 196.0 } else { 273.0 }],
             false,
             LIGHT_BG(),
             |ui, o| {
@@ -120,20 +128,47 @@ impl CategoryDialog {
                     o.x + 408.0,
                     "category-types-hint",
                 );
-                label(112.0, crate::i18n::mark("Folder:"));
+                let offset = if built_in { 0.0 } else { 77.0 };
+                if !built_in {
+                    winui::checkbox_light(
+                        ui,
+                        o + egui::vec2(98.0, 95.0),
+                        &mut self.limit_sites,
+                        "Only match downloads from these sites",
+                        true,
+                    );
+                    winui::edit_light(
+                        ui,
+                        r(o, 98.0, 116.0, 310.0, 23.0),
+                        &mut self.sites,
+                        self.limit_sites,
+                        false,
+                    );
+                    winui::fit(
+                        ui,
+                        &p,
+                        o.x + 98.0,
+                        o.y + 153.0,
+                        crate::i18n::t("Separate sites with spaces. Use * as a wildcard."),
+                        LIGHT_DISABLED(),
+                        o.x + 408.0,
+                        "category-sites-hint",
+                    );
+                }
+                label(112.0 + offset, crate::i18n::mark("Folder:"));
                 // Browse as wide as its label in this language (#192); the box ends 8 px before.
                 let (browse_x, browse_w) =
                     winui::buttons_to_right(&p, 408.0, 8.0, &[("Browse...", 73.0)], 160.0)[0];
                 winui::edit_light(
                     ui,
-                    r(o, 98.0, 98.0, browse_x - 8.0 - 98.0, 23.0),
+                    r(o, 98.0, 98.0 + offset, browse_x - 8.0 - 98.0, 23.0),
                     &mut self.folder,
                     true,
                     false,
                 );
                 if winui::button_light(
                     ui,
-                    r(o, browse_x, 99.0, browse_w, 21.0),
+                    r(o, browse_x, 99.0 + offset, browse_w, 21.0),
                     "Browse...",
                     ButtonKind::Normal,
                     false,
@@ -171,17 +206,20 @@ impl CategoryDialog {
                         ui,
                         &p,
                         o.x + 98.0,
-                        o.y + 142.0,
+                        o.y + 142.0 + offset,
                         e,
                         winui::ERROR(),
                         o.x + 408.0,
                         "category-taken",
                     );
                 }
-                let valid = built_in || (!name.is_empty() && !taken);
+                let valid = built_in
+                    || (!name.is_empty()
+                        && !taken
+                        && (!self.limit_sites || !self.sites.trim().is_empty()));
                 let ok = winui::button_light(
                     ui,
-                    r(o, 254.0, 164.0, 73.0, 21.0),
+                    r(o, 254.0, 164.0 + offset, 73.0, 21.0),
                     "OK",
                     if valid {
                         ButtonKind::Default
@@ -199,7 +237,7 @@ impl CategoryDialog {
                 .clicked();
                 let cancel = winui::button_light(
                     ui,
-                    r(o, 335.0, 164.0, 73.0, 21.0),
+                    r(o, 335.0, 164.0 + offset, 73.0, 21.0),
                     "Cancel",
                     ButtonKind::Normal,
                     false,
@@ -221,6 +259,11 @@ impl CategoryDialog {
                 target: self.target,
                 name: self.name.trim().to_owned(),
                 types: normalize_types(&self.types),
+                sites: if self.limit_sites {
+                    self.sites.split_whitespace().collect::<Vec<_>>().join(" ")
+                } else {
+                    String::new()
+                },
                 folder: self.folder.trim().to_owned(),
             }),
         }
@@ -268,6 +311,7 @@ fn builtin_entry(settings: &mut Settings, cat: Category) -> &mut BuiltinEdit {
                 category: cat,
                 name: None,
                 types: None,
+                sites: String::new(),
                 deleted: false,
             });
             settings.builtin_categories.len() - 1
@@ -280,7 +324,7 @@ fn builtin_entry(settings: &mut Settings, cat: Category) -> &mut BuiltinEdit {
 fn tidy_builtin(settings: &mut Settings) {
     settings
         .builtin_categories
-        .retain(|e| e.name.is_some() || e.types.is_some() || e.deleted);
+        .retain(|e| e.name.is_some() || e.types.is_some() || !e.sites.is_empty() || e.deleted);
 }
 
 /// The five built-in categories by file type, as Restore lists them.
@@ -297,6 +341,7 @@ pub fn apply(settings: &mut Settings, e: CategoryEdit, downloads: &Path) -> Cate
             if let Some(c) = settings.custom_categories.iter_mut().find(|c| c.id == id) {
                 c.name = e.name.clone();
                 c.types = e.types.clone();
+                c.sites = e.sites.clone();
             }
             Category::Custom(id)
         }
@@ -313,6 +358,7 @@ pub fn apply(settings: &mut Settings, e: CategoryEdit, downloads: &Path) -> Cate
             let entry = builtin_entry(settings, c);
             entry.name = (!shipped_name && !name.is_empty()).then(|| name.to_owned());
             entry.types = (!shipped_types).then(|| normalize_types(&e.types));
+            entry.sites = e.sites.clone();
             tidy_builtin(settings);
             settings.publish_categories();
             c
@@ -328,6 +374,7 @@ pub fn apply(settings: &mut Settings, e: CategoryEdit, downloads: &Path) -> Cate
                 id,
                 name: e.name.clone(),
                 types: e.types.clone(),
+                sites: e.sites.clone(),
                 folder: None,
             });
             Category::Custom(id)
@@ -403,8 +450,46 @@ mod tests {
             target: Target::Edit(cat),
             name: name.into(),
             types: types.into(),
+            sites: String::new(),
             folder: folder.into(),
         }
+    }
+
+    #[test]
+    fn category_site_rules_match_hosts_and_restrict_file_types() {
+        let _turn = registry();
+        let mut settings = Settings::default();
+        let downloads = Path::new("downloads");
+        let category = apply(
+            &mut settings,
+            CategoryEdit {
+                target: Target::New,
+                name: "Series".into(),
+                types: "MKV".into(),
+                sites: "example.com *.cdn.example.org".into(),
+                folder: String::new(),
+            },
+            downloads,
+        );
+        let classify = |name, url| Category::of_source(name, Some(&url::Url::parse(url).unwrap()));
+        assert_eq!(classify("video.mkv", "https://example.com/file"), category);
+        assert_eq!(
+            classify("video.mkv", "https://x.cdn.example.org/file"),
+            category
+        );
+        assert_eq!(
+            classify("video.mkv", "https://example.com.evil.test/file"),
+            Category::Video
+        );
+        assert_eq!(
+            classify("manual.pdf", "https://example.com/file"),
+            Category::Documents
+        );
+
+        let mut site_only = edit(category, "Series", "", "");
+        site_only.sites = "example.com".into();
+        apply(&mut settings, site_only, downloads);
+        assert_eq!(classify("README", "https://example.com/file"), category);
     }
 
     #[test]
@@ -487,6 +572,7 @@ mod tests {
                 target: Target::New,
                 name: "Books".into(),
                 types: "EPUB".into(),
+                sites: String::new(),
                 folder: String::new(),
             },
             downloads,
@@ -524,6 +610,7 @@ mod tests {
             target: Target::New,
             name: "Books".into(),
             types: "EPUB MOBI".into(),
+            sites: String::new(),
             folder: String::new(),
         };
         let cat = apply(&mut s, e, downloads);
@@ -537,6 +624,7 @@ mod tests {
             target: Target::Edit(cat),
             name: "Books".into(),
             types: "EPUB".into(),
+            sites: String::new(),
             folder: r"D:\Library".into(),
         };
         apply(&mut s, e, downloads);

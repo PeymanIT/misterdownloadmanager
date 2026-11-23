@@ -6,6 +6,9 @@
 // Also embeds the exe's icon (Explorer, taskbar before the window sets its own) and version
 // info.
 fn main() {
+    let version = include_str!("../../VERSION").trim();
+    println!("cargo:rerun-if-changed=../../VERSION");
+    println!("cargo:rustc-env=MDM_VERSION={version}");
     catalogs();
     commit();
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -25,6 +28,14 @@ fn main() {
     if windows {
         println!("cargo:rerun-if-changed=assets/icons/app/mdm.ico");
         let mut res = winresource::WindowsResource::new();
+        use winresource::VersionInfo;
+        let numeric = version.split('.').fold(0u64, |parts, part| {
+            (parts << 16) | u64::from(part.parse::<u16>().expect("version component"))
+        });
+        res.set_version_info(VersionInfo::FILEVERSION, numeric)
+            .set_version_info(VersionInfo::PRODUCTVERSION, numeric)
+            .set("FileVersion", version)
+            .set("ProductVersion", version);
         res.set_icon("assets/icons/app/mdm.ico")
             .set("ProductName", "Mister Download Manager")
             .set("FileDescription", "Mister Download Manager")

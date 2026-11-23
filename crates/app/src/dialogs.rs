@@ -603,14 +603,23 @@ pub struct NewUrl {
     pub login: Option<(String, String)>,
 }
 
+pub enum AddUrlInput {
+    Single(NewUrl),
+    Batch(Vec<Url>),
+}
+
 impl AddUrl {
     /// Opens like IDM's: pre-filled with the clipboard's text when it is an http(s) URL (or a
     /// magnet link: OK then opens Add torrent).
-    pub fn from_clipboard(history: &[String]) -> Self {
-        let clip = crate::clipboard_text().unwrap_or_default();
+    pub fn from_text(history: &[String], clip: &str) -> Self {
         let clip = clip.trim();
         let address = match Url::parse(clip) {
-            Ok(u) if mdm_engine::supported(&u) || u.scheme() == "magnet" => clip.to_owned(),
+            Ok(u)
+                if !clip.contains(char::is_whitespace)
+                    && (mdm_engine::supported(&u) || u.scheme() == "magnet") =>
+            {
+                clip.to_owned()
+            }
             _ => String::new(),
         };
         AddUrl {
@@ -620,7 +629,7 @@ impl AddUrl {
         }
     }
 
-    pub fn show(&mut self, ctx: &egui::Context) -> Outcome<NewUrl> {
+    pub fn show(&mut self, ctx: &egui::Context) -> Outcome<AddUrlInput> {
         window(
             ctx,
             "add-url",
@@ -639,6 +648,17 @@ impl AddUrl {
                     winui::TEXT(),
                 );
                 let addr_rc = r(o, 68.0, 11.0, 396.0, 21.0);
+                if let Some(urls) = ui.input(|input| {
+                    input.events.iter().find_map(|event| {
+                        let egui::Event::Paste(text) = event else {
+                            return None;
+                        };
+                        let urls = crate::batch::clipboard_urls(text);
+                        (urls.len() > 1).then_some(urls)
+                    })
+                }) {
+                    return Outcome::Done(AddUrlInput::Batch(urls));
+                }
                 let addr = winui::combo_edit(ui, addr_rc, &mut self.address);
                 // An error about the address goes once it is edited.
                 if addr.changed() {
@@ -778,12 +798,12 @@ impl AddUrl {
                 if ok || (enter && !list_was_open) {
                     match crate::model::parse_address(&self.address) {
                         Ok(url) if mdm_engine::supported(&url) || url.scheme() == "magnet" => {
-                            return Outcome::Done(NewUrl {
+                            return Outcome::Done(AddUrlInput::Single(NewUrl {
                                 url,
                                 login: self
                                     .auth
                                     .then(|| (self.login.clone(), self.password.clone())),
-                            });
+                            }));
                         }
                         _ => self.error = Some(crate::i18n::t("Invalid address").into()),
                     }
@@ -880,7 +900,7 @@ impl FileInfo {
         let name = from_browser
             .clone()
             .unwrap_or_else(|| mdm_engine::naming::file_name(None, &new.url));
-        let category = Category::of(&name);
+        let category = Category::of_source(&name, Some(&new.url));
         let folder = crate::model::category_folder(category, &downloads, &dirs);
         let save_as = display_path(&mdm_engine::naming::destination(&folder, &name));
         let (probe, info) = match from_browser {
@@ -972,7 +992,7 @@ impl FileInfo {
                 let from_browser = crate::debrid::browser_started(&self.context);
                 if !self.edited {
                     let name = mdm_engine::naming::file_name(None, &url);
-                    self.category = Category::of(&name);
+                    self.category = Category::of_source(&name, Some(&url));
                     let dir =
                         crate::model::category_folder(self.category, &self.downloads, &self.dirs);
                     self.save_as = display_path(&mdm_engine::naming::destination(&dir, &name));
@@ -1095,7 +1115,7 @@ impl FileInfo {
                 pi
             });
             if let (Ok(pi), false) = (&res, self.edited) {
-                self.category = Category::of(&pi.file_name);
+                self.category = Category::of_source(&pi.file_name, Some(&self.url));
                 let dir = crate::model::category_folder(self.category, &self.downloads, &self.dirs);
                 self.save_as = display_path(&mdm_engine::naming::destination(&dir, &pi.file_name));
             }
@@ -2238,49 +2258,65 @@ impl ConfirmDelete {
 
     pub fn show(&mut self, ctx: &egui::Context) -> Outcome<(bool, bool)> {
         let n = self.ids.len() as u64;
-        let extra = grow_extra(ctx, "confirm-delete");
-        question(
+        let text = if n == 1 && self.unfinished {
+            crate::i18n::t(
+                "The selected download is not complete. Are you sure you want to delete
+it from Mister Download Manager list of downloads?",
+            )
+            .to_owned()
+        } else if n == 1 {
+            // The whole name (two similar names must stay apart): the box grows.
+            let name = self.name.clone();
+            crate::i18n::fmt(
+                crate::i18n::t(
+                    "Are you sure you want to delete \"{name}\" from Mister Download Manager list of downloads?",
+                ),
+                // A file name keeps its own direction (an Arabic one reads right to left).
+                &[("name", &crate::i18n::isolate(&name))],
+            )
+        } else {
+            // Two or more (one download has its own sentences above); the singular form
+            // is for languages whose "one" form also counts 21, 31…
+            crate::i18n::fmt(
+                // i18n: never shown for a single download
+                &crate::i18n::tn(
+                    n,
+                    "Are you sure you want to delete {n} download from Mister Download Manager list of downloads?",
+                    "Are you sure you want to delete these {n} downloads from Mister Download Manager list of downloads?",
+                ),
+                &[("n", &crate::i18n::integer(n))],
+            )
+        };
+        self.show_question(
             ctx,
             "confirm-delete",
             "Confirm deletion of downloads",
+            &text,
+        )
+    }
+
+    fn show_question(
+        &mut self,
+        ctx: &egui::Context,
+        key: &'static str,
+        title: &'static str,
+        text: &str,
+    ) -> Outcome<(bool, bool)> {
+        let n = self.ids.len() as u64;
+        let extra = grow_extra(ctx, key);
+        question(
+            ctx,
+            key,
+            title,
             [374.0, 146.0 + extra],
             false,
             winui::LIGHT_BG(),
             |ui, o| {
                 let p = ui.painter().clone();
                 let black = winui::LIGHT_TEXT();
-                let text = if n == 1 && self.unfinished {
-                    crate::i18n::t(
-                        "The selected download is not complete. Are you sure you want to delete
-it from Mister Download Manager list of downloads?",
-                    )
-                    .to_owned()
-                } else if n == 1 {
-                    // The whole name (two similar names must stay apart): the box grows.
-                    let name = self.name.clone();
-                    crate::i18n::fmt(
-                        crate::i18n::t(
-                            "Are you sure you want to delete \"{name}\" from Mister Download Manager list of downloads?",
-                        ),
-                        // A file name keeps its own direction (an Arabic one reads right to left).
-                        &[("name", &crate::i18n::isolate(&name))],
-                    )
-                } else {
-                    // Two or more (one download has its own sentences above); the singular form
-                    // is for languages whose "one" form also counts 21, 31…
-                    crate::i18n::fmt(
-                        // i18n: never shown for a single download
-                        &crate::i18n::tn(
-                            n,
-                            "Are you sure you want to delete {n} download from Mister Download Manager list of downloads?",
-                            "Are you sure you want to delete these {n} downloads from Mister Download Manager list of downloads?",
-                        ),
-                        &[("n", &crate::i18n::integer(n))],
-                    )
-                };
                 let lines =
-                    winui::paragraph(&p, o.x + 11.0, o.y + 21.0, &text, black, o.x + 362.0, 13.0);
-                grow_to(ui.ctx(), "confirm-delete", lines, 3);
+                    winui::paragraph(&p, o.x + 11.0, o.y + 21.0, text, black, o.x + 362.0, 13.0);
+                grow_to(ui.ctx(), key, lines, 3);
                 let o = o + vec2(0.0, extra);
                 let files = if n == 1 {
                     crate::i18n::t("Also delete the file from disk").to_owned()
@@ -2328,6 +2364,34 @@ it from Mister Download Manager list of downloads?",
                 }
             },
         )
+    }
+}
+
+/// Delete Completed owns a confirmation separate from the selected-download dialog.
+pub struct ConfirmDeleteCompleted(ConfirmDelete);
+
+impl ConfirmDeleteCompleted {
+    pub fn new(ids: Vec<u64>, files: bool) -> Self {
+        Self(ConfirmDelete::new(ids, String::new(), false, files))
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context) -> Outcome<(bool, bool)> {
+        let n = self.0.ids.len() as u64;
+        let text = crate::i18n::tn(
+            n,
+            "Remove {n} completed download from the list?",
+            "Remove {n} completed downloads from the list?",
+        );
+        self.0.show_question(
+            ctx,
+            "confirm-delete-completed",
+            "Confirm deletion of completed downloads",
+            &text,
+        )
+    }
+
+    pub fn into_ids(self) -> Vec<u64> {
+        self.0.ids
     }
 }
 
@@ -2538,6 +2602,7 @@ pub struct QueuePick {
     names: Vec<String>,
     chosen: usize,
     start: bool,
+    dont_show: bool,
 }
 
 impl QueuePick {
@@ -2546,15 +2611,16 @@ impl QueuePick {
             names,
             chosen: 0,
             start: false,
+            dont_show: false,
         }
     }
 
-    pub fn show(&mut self, ctx: &egui::Context) -> Outcome<(usize, bool)> {
+    pub fn show(&mut self, ctx: &egui::Context) -> Outcome<(usize, bool, bool)> {
         window(
             ctx,
             "queue-pick",
             "Download later",
-            [340.0, 110.0],
+            [340.0, 134.0],
             false,
             winui::LIGHT_BG(),
             |ui, o| {
@@ -2584,9 +2650,16 @@ impl QueuePick {
                     "Start the queue now",
                     true,
                 );
+                winui::checkbox_light(
+                    ui,
+                    o + vec2(100.0, 67.0),
+                    &mut self.dont_show,
+                    "Don't show this dialog again",
+                    true,
+                );
                 let ok = winui::button_light(
                     ui,
-                    r(o, 174.0, 78.0, 73.0, 21.0),
+                    r(o, 174.0, 102.0, 73.0, 21.0),
                     "OK",
                     ButtonKind::Default,
                     false,
@@ -2594,7 +2667,7 @@ impl QueuePick {
                 .clicked();
                 let cancel = winui::button_light(
                     ui,
-                    r(o, 255.0, 78.0, 73.0, 21.0),
+                    r(o, 255.0, 102.0, 73.0, 21.0),
                     "Cancel",
                     ButtonKind::Normal,
                     false,
@@ -2603,7 +2676,7 @@ impl QueuePick {
                 if cancel || winui::escape_pressed(ui) {
                     Outcome::Closed
                 } else if ok || winui::enter_pressed(ui) {
-                    Outcome::Done((self.chosen, self.start))
+                    Outcome::Done((self.chosen, self.start, self.dont_show))
                 } else {
                     Outcome::Open
                 }

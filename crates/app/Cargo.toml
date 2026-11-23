@@ -65,6 +65,8 @@ brotli-decompressor = "6.2.0"
 roxmltree = "0.20.0"
 regex = "1.13.1"
 
+tempfile.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
 # Windows can draw with Direct3D 12 instead of OpenGL (#89, renderer.rs): eframe's wgpu renderer
@@ -131,7 +133,6 @@ brotli = "9.1.1"
 winresource = "0.1"
 
 [dev-dependencies]
-tempfile.workspace = true
 # secrets.rs's test that no secret reaches the log.
 tracing-subscriber.workspace = true
 # The command line's tests (tests/cli_*.rs) download from it.

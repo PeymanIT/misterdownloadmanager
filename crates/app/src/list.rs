@@ -47,7 +47,7 @@ themed! {
 /// "Added" (2026-10-30: when the download was added; sorts in order of addition), "Source"
 /// (D-014: a Web or Torrent chip, first by default), and a torrent's "Peers" and "Share ratio"
 /// (#357: how many peers it has connected and what it has given back).
-pub const COLS: usize = 12;
+pub const COLS: usize = 13;
 pub const TITLES: [&str; COLS] = [
     "File Name",
     // i18n: column title: one letter for Queue (the column is narrow)
@@ -69,6 +69,7 @@ pub const TITLES: [&str; COLS] = [
     "Peers",
     // i18n: column title: what a torrent has sent to peers against what it took
     "Share ratio",
+    "Save to",
 ];
 /// The "Added" column's data slot.
 pub const ADDED: usize = 8;
@@ -78,15 +79,17 @@ pub const SOURCE: usize = 9;
 pub const PEERS: usize = 10;
 /// The "Share ratio" column's data slot (a torrent's sent over taken; blank otherwise).
 pub const RATIO: usize = 11;
+/// The "Save to" column's data slot.
+pub const SAVE_TO: usize = 12;
 
 /// IDM's default column widths (and ours for Added, room for a 12-hour clock's
 /// `Oct 28 9:05:01 AM 2026`, Source, Peers and Share ratio).
 pub const DEFAULT_WIDTHS: [f32; COLS] = [
-    150.0, 20.0, 75.0, 65.0, 75.0, 95.0, 65.0, 200.0, 145.0, 62.0, 64.0, 92.0,
+    150.0, 20.0, 75.0, 65.0, 75.0, 95.0, 65.0, 200.0, 145.0, 62.0, 64.0, 92.0, 280.0,
 ];
 /// Default display order: Source first, then IDM's, a torrent's two columns after its rate, and
 /// Added after Last Try Date.
-const DEFAULT_ORDER: [usize; COLS] = [SOURCE, 0, 1, 2, 3, 4, 5, PEERS, RATIO, 6, ADDED, 7];
+const DEFAULT_ORDER: [usize; COLS] = [SOURCE, 0, 1, 2, 3, 4, 5, PEERS, RATIO, 6, ADDED, 7, SAVE_TO];
 
 const MIN_WIDTH: f32 = 16.0;
 /// How far from a separator a press grabs it for resizing.
@@ -252,8 +255,8 @@ impl ListState {
 
     /// Restore a saved layout. One saved before "Added" existed gets it after Last Try Date,
     /// one saved before "Source" gets it first, one saved before "Peers" and "Share ratio" gets
-    /// them after Transfer rate; a layout that doesn't name every column exactly once is
-    /// ignored.
+    /// them after Transfer rate. Older layouts get Save to on the right. A layout that
+    /// doesn't name every column exactly once is ignored.
     pub fn apply(&mut self, mut l: Layout) {
         if !l.order.contains(&SOURCE) {
             l.order.insert(0, SOURCE);
@@ -281,6 +284,9 @@ impl ListState {
                 .position(|c| *c == PEERS)
                 .map_or(l.order.len(), |p| p + 1);
             l.order.insert(at, RATIO);
+        }
+        if !l.order.contains(&SAVE_TO) {
+            l.order.push(SAVE_TO);
         }
         let mut seen = l.order.clone();
         seen.sort_unstable();
@@ -930,7 +936,12 @@ pub fn show(
                     continue;
                 }
                 let value = cell_text(*c, &row.cells[*c]);
-                let s = winui::ellipsize(&bp, &font, &value, x1 - tx - 3.0);
+                let available = x1 - tx - 3.0;
+                let s = if *c == SAVE_TO {
+                    winui::ellipsize_middle(&bp, &font, &value, available)
+                } else {
+                    winui::ellipsize(&bp, &font, &value, available)
+                };
                 // A cut cell shows its whole text on hover (Windows' list label tip); the
                 // Status cell shows the download's recent events.
                 if resp
@@ -1196,7 +1207,7 @@ fn cell_text(col: usize, s: &str) -> String {
     match col {
         0 | 7 => crate::i18n::isolate(s),
         // Dates, a peer count and a ratio read left to right.
-        6 | ADDED | PEERS | RATIO => crate::i18n::ltr(s),
+        6 | ADDED | PEERS | RATIO | SAVE_TO => crate::i18n::ltr(s),
         _ => s.to_owned(),
     }
 }
@@ -1588,12 +1599,14 @@ mod tests {
         // Source first, the two torrent columns after Transfer rate, Added after Last Try Date.
         assert_eq!(
             st.order,
-            [SOURCE, 0, 2, 1, 3, 4, 5, PEERS, RATIO, 6, ADDED, 7]
+            [SOURCE, 0, 2, 1, 3, 4, 5, PEERS, RATIO, 6, ADDED, 7, SAVE_TO]
         );
         assert_eq!(st.widths[0], 200.0, "the saved widths stay");
         assert_eq!(st.widths[ADDED], DEFAULT_WIDTHS[ADDED]);
         assert!(st.visible[ADDED]);
         assert!(st.visible[SOURCE]);
+        assert!(st.visible[SAVE_TO]);
+        assert_eq!(st.widths[SAVE_TO], DEFAULT_WIDTHS[SAVE_TO]);
         // A layout saved before they existed gets their defaults, shown.
         assert_eq!(st.widths[PEERS], DEFAULT_WIDTHS[PEERS]);
         assert_eq!(st.widths[RATIO], DEFAULT_WIDTHS[RATIO]);
@@ -1617,7 +1630,7 @@ mod tests {
         st.apply(old);
         assert_eq!(
             st.order,
-            [SOURCE, 0, 1, 2, 3, 4, 5, PEERS, RATIO, 6, ADDED, 7]
+            [SOURCE, 0, 1, 2, 3, 4, 5, PEERS, RATIO, 6, ADDED, 7, SAVE_TO]
         );
         assert!(st.widths[PEERS] > 0.0 && st.widths[RATIO] > 0.0);
         // A layout that names one column twice (and so misses another) is ignored whole.

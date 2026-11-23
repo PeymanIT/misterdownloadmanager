@@ -15,9 +15,8 @@ $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $dist = Join-Path $root "target\dist"
 $bin = Join-Path $root "target\release"
 
-$cargo = Get-Content (Join-Path $root "Cargo.toml") -Raw
-$version = [regex]::Match($cargo, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
-if (-not $version) { throw "no version in Cargo.toml" }
+$version = (Get-Content (Join-Path $root "VERSION") -Raw).Trim()
+if ($version -notmatch '^\d+\.\d+\.\d+\.\d+$') { throw "Invalid Windows release version in VERSION" }
 
 if (-not $NoBuild) {
   # The build machine's paths out of the programs (#25): panic locations and debug info say

@@ -758,6 +758,68 @@ pub async fn probe(url: Url, headers: HeaderMap, opts: &Options) -> Result<Probe
     probe_kept(url, headers, opts).await.map(|(info, _)| info)
 }
 
+/// Read the size of a waiting download without streaming its contents.
+pub async fn probe_size(
+    url: Url,
+    mut headers: HeaderMap,
+    opts: &Options,
+) -> Result<Option<u64>, Error> {
+    if opts.post.is_some() {
+        return Ok(None);
+    }
+    if crate::ftp::is_ftp(&url) {
+        let site = crate::ftp::Site::new(&url, &headers, opts)?;
+        return Ok(site.check().await?.size);
+    }
+
+    let as_get = AsGet::default();
+    let seen = Arc::new(crate::server::ServerSeen::default());
+    let client = client(opts, &url, &as_get, &seen)?;
+    headers.insert(
+        header::ACCEPT_ENCODING,
+        HeaderValue::from_static("identity"),
+    );
+    let head = client
+        .head(url.clone())
+        .headers(headers.clone())
+        .send()
+        .await?;
+    let file_size = |response: &Response| {
+        if is_web_page(response.headers())
+            && !expects_web_page(Path::new(&naming::file_name(None, &url)), None)
+            && !response.headers().contains_key(header::CONTENT_DISPOSITION)
+        {
+            return None;
+        }
+        match response.status() {
+            StatusCode::PARTIAL_CONTENT => parse_content_range(response.headers()).ok()?.2,
+            StatusCode::OK => header_str(response.headers(), header::CONTENT_LENGTH)?
+                .parse()
+                .ok(),
+            _ => None,
+        }
+    };
+    if let Some(size) = file_size(&head) {
+        return Ok(Some(size));
+    }
+    if !head.status().is_success()
+        && !matches!(
+            head.status(),
+            StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED | StatusCode::FORBIDDEN
+        )
+    {
+        return Ok(None);
+    }
+    drop(head);
+
+    // Some hosts only expose the total through Content-Range. Drop the response at its headers.
+    headers.insert(header::RANGE, HeaderValue::from_static("bytes=0-0"));
+    let response = build(&client, url.clone(), None, &headers, &opts.user_agent)
+        .send()
+        .await?;
+    Ok(file_size(&response))
+}
+
 /// The open answer of a look (`probe_kept`), for the download that follows it to read (#28): a
 /// one-time link, or a host that allows one download at a time, refuses the download asking
 /// again. Dropping it closes the connection.

@@ -32,6 +32,8 @@ pub struct CustomCategory {
     pub id: u32,
     pub name: String,
     pub types: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sites: String,
     pub folder: Option<String>,
 }
 
@@ -59,6 +61,8 @@ pub struct BuiltinEdit {
     /// Its file types, as Options lists them (`MP3 FLAC`; None: the shipped ones).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub types: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sites: String,
     /// Deleted: not in the Categories pane, Options or Download File Info, and no file goes to it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deleted: bool,
@@ -98,6 +102,42 @@ fn type_matches(pattern: &str, ext: &str) -> bool {
         Some(prefix) => ext.starts_with(prefix),
         None => ext == pattern,
     }
+}
+
+/// Match an entire hostname; '*' can span any number of characters.
+fn site_matches(pattern: &str, host: &str) -> bool {
+    let pattern = pattern.to_ascii_lowercase();
+    let pattern = pattern
+        .split_once("://")
+        .map_or(pattern.as_str(), |(_, host)| host);
+    let pattern = pattern
+        .split('/')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('.');
+    if pattern.is_empty() {
+        return false;
+    }
+    let host = host.trim_end_matches('.');
+    let Some((first, rest)) = pattern.split_once('*') else {
+        return host.eq_ignore_ascii_case(pattern);
+    };
+    let (middle, last) = rest
+        .rsplit_once('*')
+        .map_or((None, rest), |(m, l)| (Some(m), l));
+    let Some(mut remaining) = host
+        .strip_prefix(first)
+        .and_then(|host| host.strip_suffix(last))
+    else {
+        return false;
+    };
+    for part in middle.into_iter().flat_map(|parts| parts.split('*')) {
+        let Some((_, rest)) = remaining.split_once(part) else {
+            return false;
+        };
+        remaining = rest;
+    }
+    true
 }
 
 impl Category {
@@ -255,25 +295,57 @@ impl Category {
         }
     }
 
-    /// The category a file name falls into: the user's categories first (that is why they made
-    /// one), then IDM's; Torrents only by source, never by name.
-    pub fn of(file_name: &str) -> Category {
-        let Some((_, ext)) = file_name.rsplit_once('.') else {
-            return Category::General;
-        };
-        let ext = ext.to_ascii_lowercase();
+    pub fn sites_text(self) -> String {
+        match self {
+            Self::Custom(id) => custom(id).map(|c| c.sites).unwrap_or_default(),
+            c => builtin(c).map(|e| e.sites).unwrap_or_default(),
+        }
+    }
+
+    /// A matching site rule takes precedence over the usual extension-only rules.
+    pub fn of_source(file_name: &str, source: Option<&Url>) -> Category {
+        let ext = file_name
+            .rsplit_once('.')
+            .map(|(_, ext)| ext.to_ascii_lowercase());
+        let host = source.and_then(Url::host_str);
         let custom: Vec<Category> = CUSTOM
             .read()
             .unwrap()
             .iter()
             .map(|c| Category::Custom(c.id))
             .collect();
-        // A deleted built-in takes no file: its types go to another category, or to General.
-        custom
-            .into_iter()
-            .chain(Category::BUILT_IN.into_iter().filter(|c| !c.deleted()))
-            .find(|c| c.extensions().iter().any(|p| type_matches(p, &ext)))
-            .unwrap_or(Category::General)
+        let categories = custom.into_iter().chain(
+            Category::BUILT_IN
+                .into_iter()
+                .filter(|c| c.editable() && !c.deleted()),
+        );
+        let mut fallback = Category::General;
+        for category in categories {
+            let sites = category.sites_text();
+            let types = category.extensions();
+            let matches_type = ext
+                .as_deref()
+                .is_some_and(|ext| types.iter().any(|pattern| type_matches(pattern, ext)));
+            if sites.is_empty() {
+                if fallback == Category::General && matches_type {
+                    fallback = category;
+                }
+            } else if (types.is_empty() || matches_type)
+                && host.is_some_and(|host| {
+                    sites
+                        .split_whitespace()
+                        .any(|site| site_matches(site, host))
+                })
+            {
+                return category;
+            }
+        }
+        fallback
+    }
+
+    #[cfg(test)]
+    pub fn of(file_name: &str) -> Category {
+        Self::of_source(file_name, None)
     }
 
     /// Default folder: `Downloads\` for General, `Downloads\<Category>\` otherwise (a user's
@@ -344,6 +416,9 @@ pub struct Item {
     pub url: Url,
     pub file_name: String,
     pub dest: PathBuf,
+    /// A destination chosen while the file is still being written at dest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_when_done: Option<PathBuf>,
     pub size: Option<u64>,
     pub downloaded: u64,
     pub status: Status,
@@ -680,6 +755,7 @@ impl Item {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default(),
             dest,
+            move_when_done: None,
             size: None,
             downloaded: 0,
             status: Status::Queued,
@@ -708,6 +784,11 @@ impl Item {
             notices: Vec::new(),
         }
     }
+    /// The requested save location, which can differ from the active part file's location.
+    pub fn save_to(&self) -> &Path {
+        self.move_when_done.as_deref().unwrap_or(&self.dest)
+    }
+
     /// This row's resume state is at its place. `downloaded` can't say: after a crash the list
     /// holds what it held at its last save, often nothing.
     pub fn owns_resume_state(&self) -> bool {
@@ -751,14 +832,16 @@ impl Item {
             if *f != self.dest {
                 // The file as saved (a video's real extension, a numbered duplicate, the name
                 // the server gave).
+                let was_automatic = guessed
+                    && self.category == Category::of_source(&self.file_name, Some(&self.url));
                 self.dest = f.clone();
                 if let Some(name) = f.file_name() {
                     self.file_name = name.to_string_lossy().into_owned();
                 }
                 // The guess's category was the address's: the real name's now (the file stays
                 // in the folder it was started in).
-                if guessed {
-                    self.category = Category::of(&self.file_name);
+                if was_automatic {
+                    self.category = Category::of_source(&self.file_name, Some(&self.url));
                 }
             }
         }
