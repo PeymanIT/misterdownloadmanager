@@ -409,6 +409,43 @@ fn pm_error(code: &str) -> Response {
         .into_response()
 }
 
+pub async fn dl_account(headers: HeaderMap) -> Response {
+    let Some(premium) = bearer(&headers) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(json!({"success":false,"error":"badToken"})),
+        )
+            .into_response();
+    };
+    axum::Json(
+        json!({"success":true,"value":{"username":"lab","accountType":u8::from(premium),
+        "premiumLeft":if premium { 86400 } else { 0 }}}),
+    )
+    .into_response()
+}
+
+pub async fn dl_hosts() -> Response {
+    axum::Json(json!({"success":true,"value":[{"status":1,"domains":[HOSTER]}]})).into_response()
+}
+
+pub async fn dl_add(headers: HeaderMap, body: Bytes) -> Response {
+    if bearer(&headers) != Some(true) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(json!({"success":false,"error":"badToken"})),
+        )
+            .into_response();
+    }
+    let form: HashMap<String, String> = serde_urlencoded::from_bytes(&body).unwrap_or_default();
+    let link = form.get("url").and_then(|link| url::Url::parse(link).ok());
+    match link.as_ref().map(|link| direct_for(&headers, link)) {
+        Some(Ok((size, name, direct))) => axum::Json(json!({"success":true,
+            "value":{"name":name,"downloadUrl":direct,"size":size,"chunk":4}}))
+        .into_response(),
+        _ => axum::Json(json!({"success":false,"error":"fileNotFound"})).into_response(),
+    }
+}
+
 /// `GET /pm/api/account/info`.
 pub async fn pm_account(headers: HeaderMap) -> Response {
     let Some(premium) = bearer(&headers) else {

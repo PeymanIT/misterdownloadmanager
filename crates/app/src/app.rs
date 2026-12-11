@@ -85,6 +85,7 @@ enum Cmd {
     Redownload,
     /// Move the file or rename it (right-click, Ctrl+M).
     MoveRename,
+    CopyUrls,
     /// Categories right-click (D-021): Add category, Properties, Delete (the user's only).
     AddCategory,
     CategoryProps(Category),
@@ -813,6 +814,19 @@ fn drive_file_behind_player(cmd: &ipc::Command) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Direct files from the browser's video button use the regular download engine.
+fn is_direct_player_video(address: &str) -> bool {
+    let Ok(url) = url::Url::parse(address) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https")
+        && url.path().rsplit_once('.').is_some_and(|(_, ext)| {
+            ["mp4", "m4v", "webm", "mov", "mkv", "ogv"]
+                .iter()
+                .any(|kind| ext.eq_ignore_ascii_case(kind))
+        })
+}
+
 pub fn auth_headers(login: Option<&(String, String)>) -> HeaderMap {
     let mut h = HeaderMap::new();
     if let Some((user, pass)) = login {
@@ -1339,22 +1353,45 @@ impl App {
         }
         left.push_str("   ·   ");
         left.push_str(&self.queue_summary());
+        let font = egui::FontId::monospace(crate::theme::metrics().font_body);
+        let (ink, activity_ink) = if crate::theme::dark_surface() {
+            (
+                egui::Color32::from_rgb(151, 228, 211),
+                egui::Color32::from_rgb(161, 207, 255),
+            )
+        } else {
+            (
+                egui::Color32::from_rgb(14, 88, 74),
+                egui::Color32::from_rgb(31, 83, 143),
+            )
+        };
+        let start = o.x + 8.0;
         let mut right_edge = o.x + w - 10.0;
-        if let Some(right) = self.activity() {
-            winui::text_right(p, right_edge, baseline, &right, winui::MUTED());
-            right_edge -= winui::text_width(p, &right) + 12.0;
+        if right_edge <= start {
+            return;
         }
-        if right_edge > o.x + 8.0 {
-            winui::fit(
-                ui,
+        if let Some(right) = self.activity() {
+            let visible = winui::ellipsize(p, &font, &right, right_edge - start);
+            let width = winui::text_width_font(p, font.clone(), &visible);
+            let rect = winui::text_font(
                 p,
-                o.x + 8.0,
+                font.clone(),
+                right_edge - width,
                 baseline,
-                &left,
-                winui::MUTED(),
-                right_edge,
-                "strip-left",
+                &visible,
+                activity_ink,
             );
+            if visible != right {
+                winui::full_on_hover(ui, rect, "strip-activity", &right);
+            }
+            right_edge -= width + 12.0;
+        }
+        if right_edge > start {
+            let visible = winui::ellipsize(p, &font, &left, right_edge - start);
+            let rect = winui::text_font(p, font, start, baseline, &visible, ink);
+            if visible != left {
+                winui::full_on_hover(ui, rect, "strip-left", &left);
+            }
         }
     }
 
@@ -2390,6 +2427,9 @@ impl App {
         if let Some(file) = drive_file_behind_player(&cmd) {
             cmd.video_page = None;
             cmd.url = Some(file);
+        } else if cmd.video_page.as_deref().is_some_and(is_direct_player_video) {
+            // Keep the original URL (including its signature), Referer and cookies.
+            cmd.url = cmd.video_page.take();
         }
         // The browser's download button over a video: the Download video window, looking the
         // page up at once.
@@ -5478,6 +5518,16 @@ impl App {
                         crate::torrentfiles::TorrentFiles::new(item, &self.torrent_host);
                 }
             }
+            Cmd::CopyUrls => {
+                let urls: Vec<_> = self.chosen(target).into_iter().map(|item| item.url.as_str()).collect();
+                if !urls.is_empty() {
+                    let text = urls.join("\n");
+                    // The clipboard watcher must not re-add links copied by this command.
+                    self.clip_reading = None;
+                    self.clip_seen = Some(Some(text.clone()));
+                    crate::copy_text(ctx, text);
+                }
+            }
             Cmd::TorrentCopyMagnet => {
                 // With its trackers, from the .torrent kept for it; else the list's address.
                 let found = target.and_then(|id| self.items.iter().find(|i| i.id == id));
@@ -6388,6 +6438,7 @@ impl App {
             ),
             Sep,
             I("Move/Rename (Ctrl-M)", Cmd::MoveRename, movable, false),
+            I("Copy URLs to Clipboard", Cmd::CopyUrls, any, false),
             Sep,
             // i18n: verb: download the file again from the start
             I("Redownload", Cmd::Redownload, redo, false),

@@ -30,6 +30,12 @@ pub struct Faults {
     /// Ignore `Range` on every Nth request only (a CDN edge without range support); the file
     /// and its validators stay the same.
     pub no_range_every: Option<u64>,
+    /// Stream full responses without Content-Length.
+    #[serde(deserialize_with = "flag_opt")]
+    pub unknown_size: Option<bool>,
+    /// Answer `bytes=0-0` as an open-ended range starting at zero.
+    #[serde(deserialize_with = "flag_opt")]
+    pub open_zero_range: Option<bool>,
     /// Answer with a small web page (a login wall) instead of the file.
     #[serde(deserialize_with = "flag_opt")]
     pub html: Option<bool>,
@@ -85,6 +91,8 @@ impl Faults {
             fail_first: over.fail_first.or(self.fail_first),
             no_range: over.no_range.or(self.no_range),
             no_range_every: over.no_range_every.or(self.no_range_every),
+            unknown_size: over.unknown_size.or(self.unknown_size),
+            open_zero_range: over.open_zero_range.or(self.open_zero_range),
             html: over.html.or(self.html),
             etag_change_every: over.etag_change_every.or(self.etag_change_every),
             etag: over.etag.clone().or(self.etag.clone()),

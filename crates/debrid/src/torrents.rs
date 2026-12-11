@@ -58,6 +58,7 @@ impl Session {
     /// Send `magnet` to the service: its id for the torrent there.
     async fn torrent_add(&self, magnet: &str) -> Result<String, Fault> {
         match self.account.service {
+            ServiceKind::DebridLink => Err(Fault::Unsupported),
             ServiceKind::RealDebrid => {
                 let t = self.with_token(|t| async move {
                     realdebrid::add_magnet(&self.http, &t, magnet).await
@@ -75,6 +76,7 @@ impl Session {
 
     async fn torrent_status(&self, id: &str) -> Result<Status, Fault> {
         match self.account.service {
+            ServiceKind::DebridLink => Err(Fault::Unsupported),
             ServiceKind::RealDebrid => {
                 self.with_token(
                     |t| async move { realdebrid::torrent_status(&self.http, &t, id).await },
@@ -92,6 +94,7 @@ impl Session {
 
     async fn torrent_delete(&self, id: &str) -> Result<(), Fault> {
         match self.account.service {
+            ServiceKind::DebridLink => Err(Fault::Unsupported),
             ServiceKind::RealDebrid => {
                 self.with_token(
                     |t| async move { realdebrid::torrent_delete(&self.http, &t, id).await },
@@ -109,12 +112,13 @@ impl Session {
 }
 
 impl Debrid {
-    /// The account torrents go to: the first one (every service takes magnets).
+    /// The first account whose torrent API is integrated.
     pub fn torrent_account(&self) -> Option<(u64, ServiceKind)> {
         self.sessions
             .read()
             .unwrap()
-            .first()
+            .iter()
+            .find(|s| s.account.service != ServiceKind::DebridLink)
             .map(|s| (s.account.id, s.account.service))
     }
 

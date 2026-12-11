@@ -1638,7 +1638,7 @@ async fn run_fresh(
         opts.max_connections = opts.max_connections.min(cap);
     }
     let preempt_after = (ttfb * PREEMPT_TTFB).max(PREEMPT_MIN);
-    let size = match resp.status() {
+    let mut size = match resp.status() {
         StatusCode::OK => resp.content_length(),
         // Some servers answer partially even without Range; accept it if it starts at 0.
         StatusCode::PARTIAL_CONTENT => match parse_content_range(resp.headers())? {
@@ -1657,6 +1657,22 @@ async fn run_fresh(
         || header_str(resp.headers(), header::ACCEPT_RANGES)
             .is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("bytes")));
     let final_url = resp.url().clone();
+    // Credentials stay with the host they were given for, with the cookies pages set on the way.
+    let mut headers = headers;
+    // Don't repeat a POST that kept its method through redirects.
+    let post = post_for(&opts, as_get.contains(&final_url), &mut headers);
+    if size.is_none() && resp.status() == StatusCode::OK && post.is_none() {
+        size = cancellable(cancel, async {
+            Ok(range_total(&client0, &resp, &headers, &opts.user_agent).await)
+        })
+        .await?;
+        if let Some(total) = size {
+            shared.event(format!(
+                "Range probe: 206 Partial Content, size {}",
+                disk::human(total)
+            ));
+        }
+    }
     shared.event(format!(
         "Connected to {}{}: {}, size {}",
         final_url.host_str().unwrap_or("?"),
@@ -1668,13 +1684,7 @@ async fn run_fresh(
         resp.status(),
         size.map_or("unknown".to_owned(), disk::human),
     ));
-    // Credentials stay with the host they were given for, with the cookies pages set on the way
-    // (`get`).
-    let mut headers = headers;
-    // A POST stays one if its redirects kept it (307, 308); it is sent again only once the
-    // server has answered a range (206): `Accept-Ranges` alone isn't proof, and a form may do
-    // something each time it is posted (an export, an order).
-    let post = post_for(&opts, as_get.contains(&final_url), &mut headers);
+    // A form may do work each time it's posted, so wait for a 206 before sending it again.
     let wait_for_ranges = post.is_some() && ranges != RANGES_YES;
     let h = resp.headers();
     // The expected hash: the user's, else what a full (200) answer announces for its content.
@@ -1772,6 +1782,39 @@ async fn run_fresh(
     };
     verify_part(shared, &dest, checksum.as_ref()).await?;
     finish(shared, file, &dest, size, stamp)
+}
+
+/// Try to learn the size without giving up the original response or reading the probe body.
+async fn range_total(
+    client: &Client,
+    original: &Response,
+    headers: &HeaderMap,
+    agent: &str,
+) -> Option<u64> {
+    let mut headers = headers.clone();
+    headers.insert(header::RANGE, HeaderValue::from_static("bytes=0-0"));
+    let request = build(client, original.url().clone(), None, &headers, agent);
+    let probe = tokio::time::timeout(Duration::from_secs(2), request.send())
+        .await
+        .ok()?
+        .ok()?;
+    if probe.status() != StatusCode::PARTIAL_CONTENT || probe.url() != original.url() {
+        return None;
+    }
+    for name in [header::ETAG, header::LAST_MODIFIED] {
+        if let (Some(first), Some(second)) =
+            (original.headers().get(&name), probe.headers().get(&name))
+            && first != second
+        {
+            return None;
+        }
+    }
+    // Some servers treat an explicit end of zero as open-ended. The response is
+    // used only for metadata, so a valid range starting at zero is enough.
+    match parse_content_range(probe.headers()).ok()? {
+        (0, end, Some(total)) if end < total => Some(total),
+        _ => None,
+    }
 }
 
 /// Prepare the destination of a new download of `size` bytes (if known), named `name()` in a

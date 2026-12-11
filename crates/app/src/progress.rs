@@ -1703,6 +1703,10 @@ fn segment_bar(p: &egui::Painter, o: Pos2, item: &Item, snap: Option<&Snapshot>)
 
 /// The connections table (spec "Connections table"): N. · Downloaded · Info.
 fn connections(ui: &mut Ui, p: &egui::Painter, o: Pos2, snap: Option<&Snapshot>) {
+    let number_left = 25.0;
+    let number_end = 63.0;
+    let downloaded_end = number_end + 100.0;
+    let info_left = downloaded_end + 7.0;
     let outer = r(o, 17.0, 273.0, 513.0, 128.0);
     winui::solid(p, outer, winui::FIELD_EDGE());
     fill(
@@ -1722,7 +1726,7 @@ fn connections(ui: &mut Ui, p: &egui::Painter, o: Pos2, snap: Option<&Snapshot>)
         o.y + 298.0,
         winui::LIST_HEADER(),
     );
-    for x in [48.0, 148.0, 498.0] {
+    for x in [number_end, downloaded_end, 498.0] {
         fill(
             p,
             o.x + x,
@@ -1732,8 +1736,7 @@ fn connections(ui: &mut Ui, p: &egui::Painter, o: Pos2, snap: Option<&Snapshot>)
             crate::theme::colors().header_sep,
         );
     }
-    // Column titles end in "..." before their column's line, whole on hover; a long "N." starts
-    // at the list's edge.
+    // Column titles end in "..." before their column's line, whole on hover.
     let head = |x: f32, right: f32, label: &str| {
         let (rc, cut) = winui::text_fit(p, o.x + x, o.y + 290.0, label, winui::TEXT(), o.x + right);
         if cut {
@@ -1741,17 +1744,15 @@ fn connections(ui: &mut Ui, p: &egui::Painter, o: Pos2, snap: Option<&Snapshot>)
         }
     };
     // i18n: column title: connection number (abbreviation of Number)
-    let number = crate::i18n::t("N.");
-    let x = if winui::text_width(p, number) > 21.0 {
-        21.0
-    } else {
-        25.0
-    };
-    head(x, 46.0, number);
+    head(number_left, number_end - 2.0, crate::i18n::t("N."));
     // i18n: column title: bytes this connection received
-    head(55.0, 146.0, crate::i18n::t("Downloaded"));
+    head(
+        number_end + 7.0,
+        downloaded_end - 2.0,
+        crate::i18n::t("Downloaded"),
+    );
     // i18n: column title: what the connection is doing
-    head(155.0, 496.0, crate::i18n::t("Info"));
+    head(info_left, 496.0, crate::i18n::t("Info"));
     // Listed by connection number, like IDM (the engine reports them in arrival order).
     let mut conns: Vec<_> = snap
         .map(|s| s.connections.iter().collect())
@@ -1774,16 +1775,17 @@ fn connections(ui: &mut Ui, p: &egui::Painter, o: Pos2, snap: Option<&Snapshot>)
     let clip = p.with_clip_rect(body);
     for (k, c) in conns.iter().skip(first).take(visible + 1).enumerate() {
         let top = o.y + 299.0 + 17.0 * k as f32;
-        winui::text_right(
+        winui::text_right_within(
             &clip,
-            o.x + 33.0,
+            o.x + number_end - 7.0,
             top + 12.0,
             &(c.id + 1).to_string(),
             winui::TEXT(),
+            o.x + number_left,
         );
         text(
             &clip,
-            o.x + 56.0,
+            o.x + number_end + 7.0,
             top + 12.0,
             &size3(c.downloaded),
             winui::TEXT(),
@@ -1814,7 +1816,7 @@ fn connections(ui: &mut Ui, p: &egui::Painter, o: Pos2, snap: Option<&Snapshot>)
         // The Info column ends at the scrollbar.
         let (rect, cut) = winui::text_fit(
             &clip,
-            o.x + 155.0,
+            o.x + info_left,
             top + 12.0,
             &info,
             winui::TEXT(),

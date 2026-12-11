@@ -83,7 +83,10 @@ async fn held(lab: &LabServer) -> Vec<String> {
 
 #[tokio::test]
 async fn a_magnet_through_each_service_comes_down_as_files() {
-    for service in ServiceKind::ALL {
+    for service in ServiceKind::ALL
+        .into_iter()
+        .filter(|s| *s != ServiceKind::DebridLink)
+    {
         let (lab, d) = setup(service).await;
         let dir = tempfile::tempdir().unwrap();
         let (t, s) = run(&d, "1234abcd", dir.path()).await;
@@ -120,7 +123,10 @@ async fn a_magnet_through_each_service_comes_down_as_files() {
 
 #[tokio::test]
 async fn a_torrent_the_service_cant_get_fails_with_its_reason() {
-    for service in ServiceKind::ALL {
+    for service in ServiceKind::ALL
+        .into_iter()
+        .filter(|s| *s != ServiceKind::DebridLink)
+    {
         let (_lab, d) = setup(service).await;
         let dir = tempfile::tempdir().unwrap();
         let (t, s) = run(&d, "dead0001", dir.path()).await;

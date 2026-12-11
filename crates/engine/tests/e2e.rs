@@ -81,6 +81,42 @@ async fn segmented_download_uses_many_connections() {
 }
 
 #[tokio::test]
+async fn unknown_size_uses_ranges_when_the_probe_returns_a_total() {
+    let s = server("unknown_size=1&rate=4M").await;
+    let (log, size) = fetch(&s, "/gen/8M/a.bin?seed=1", 1, fast_opts()).await;
+    assert_eq!(size, 8 << 20);
+    assert!(log.iter().any(|e| e.status == 200 && e.range.is_none()));
+    assert!(
+        log.iter()
+            .any(|e| e.status == 206 && e.range.as_deref() == Some("bytes=0-0"))
+    );
+    assert!(log.iter().any(|e| e.status == 206 && e.body_start > 0));
+}
+
+#[tokio::test]
+async fn unknown_size_accepts_an_open_ended_zero_probe() {
+    let s = server("unknown_size=1&open_zero_range=1&rate=4M").await;
+    let (log, size) = fetch(&s, "/gen/8M/a.bin?seed=1", 1, fast_opts()).await;
+    assert_eq!(size, 8 << 20);
+    assert!(log.iter().any(|e| {
+        e.status == 206 && e.range.as_deref() == Some("bytes=0-0") && e.body_len == size
+    }));
+    assert!(log.iter().any(|e| e.status == 206 && e.body_start > 0));
+}
+
+#[tokio::test]
+async fn unknown_size_keeps_the_original_stream_when_ranges_are_ignored() {
+    let s = server("unknown_size=1&no_range=1").await;
+    let (log, size) = fetch(&s, "/gen/2M/a.bin?seed=1", 1, fast_opts()).await;
+    assert_eq!(size, 2 << 20);
+    assert_eq!(log.iter().filter(|e| e.range.is_none()).count(), 1);
+    assert!(
+        log.iter()
+            .any(|e| e.status == 200 && e.range.as_deref() == Some("bytes=0-0"))
+    );
+}
+
+#[tokio::test]
 async fn connections_skip_a_dead_address() {
     let s = server("").await;
     let port = s.url("/").parse::<url::Url>().unwrap().port().unwrap();

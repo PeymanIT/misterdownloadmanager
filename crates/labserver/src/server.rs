@@ -382,6 +382,9 @@ impl LabServer {
             .route("/pm/api/account/info", get(debrid::pm_account))
             .route("/pm/api/services/list", get(debrid::pm_services))
             .route("/pm/api/transfer/directdl", post(debrid::pm_directdl))
+            .route("/dl/api/v2/account/infos", get(debrid::dl_account))
+            .route("/dl/api/v2/downloader/hosts", get(debrid::dl_hosts))
+            .route("/dl/api/v2/downloader/add", post(debrid::dl_add))
             // Torrents through the fake services (#44, `debrid_torrents`).
             .route(
                 "/rd/rest/1.0/torrents/addMagnet",
@@ -1147,6 +1150,9 @@ pub(crate) async fn serve(
         && let Ok(parsed) = http_range_header::parse_range_header(r)
     {
         match parsed.validate(size) {
+            Ok(_) if r == "bytes=0-0" && f.open_zero_range == Some(true) => {
+                range = Some((0, size));
+            }
             Ok(v) if v.len() == 1 => range = Some((*v[0].start(), *v[0].end() + 1)),
             Ok(_) => {}
             Err(_) => {
@@ -1176,8 +1182,10 @@ pub(crate) async fn serve(
     let mut builder = Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, content_type)
-        .header(header::CONTENT_LENGTH, end - start)
         .header(header::LAST_MODIFIED, &last_modified);
+    if status != StatusCode::OK || f.unknown_size != Some(true) {
+        builder = builder.header(header::CONTENT_LENGTH, end - start);
+    }
     if f.no_range != Some(true) {
         builder = builder.header(header::ACCEPT_RANGES, "bytes");
     }

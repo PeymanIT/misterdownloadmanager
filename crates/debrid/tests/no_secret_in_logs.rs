@@ -96,6 +96,15 @@ async fn no_token_in_any_log() {
             };
             seen.push_str(&format!("{:?} {:?}", snap.events, snap.error));
             let result = dl.wait().await;
+            if service == ServiceKind::DebridLink && !link.contains("gone=1") {
+                assert_eq!(
+                    result
+                        .as_ref()
+                        .expect("Debrid-Link downloads the file")
+                        .size,
+                    1 << 20
+                );
+            }
             seen.push_str(&format!("{result:?}"));
         }
     }

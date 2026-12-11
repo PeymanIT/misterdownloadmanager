@@ -12,6 +12,7 @@
 //! (`premiumize`), each from its own public API documentation, on one interface (`ServiceKind`).
 
 pub mod alldebrid;
+mod debridlink;
 pub mod premiumize;
 pub mod realdebrid;
 pub mod torrents;
@@ -33,14 +34,16 @@ pub enum ServiceKind {
     RealDebrid,
     AllDebrid,
     Premiumize,
+    DebridLink,
 }
 
 impl ServiceKind {
     /// Every service, in the order Options lists them.
-    pub const ALL: [ServiceKind; 3] = [
+    pub const ALL: [ServiceKind; 4] = [
         ServiceKind::RealDebrid,
         ServiceKind::AllDebrid,
         ServiceKind::Premiumize,
+        ServiceKind::DebridLink,
     ];
 
     /// The service's name, as it writes it (not translated).
@@ -49,6 +52,7 @@ impl ServiceKind {
             ServiceKind::RealDebrid => "Real-Debrid",
             ServiceKind::AllDebrid => "AllDebrid",
             ServiceKind::Premiumize => "Premiumize",
+            ServiceKind::DebridLink => "Debrid-Link",
         }
     }
 
@@ -58,13 +62,14 @@ impl ServiceKind {
             ServiceKind::RealDebrid => "https://real-debrid.com/apitoken",
             ServiceKind::AllDebrid => "https://alldebrid.com/apikeys",
             ServiceKind::Premiumize => "https://www.premiumize.me/account",
+            ServiceKind::DebridLink => "https://debrid-link.com/webapp/apikey",
         }
     }
 
     /// Whether it signs in by code in the browser (Real-Debrid's device flow, AllDebrid's PIN).
     /// Premiumize's needs a client registered by MDM's maintainer: its API key is pasted.
     pub fn signs_in_by_code(self) -> bool {
-        !matches!(self, ServiceKind::Premiumize)
+        matches!(self, ServiceKind::RealDebrid | ServiceKind::AllDebrid)
     }
 
     /// The requests a minute MDM allows itself (each service's published limit, halved or more:
@@ -74,6 +79,7 @@ impl ServiceKind {
             ServiceKind::RealDebrid => 120,
             ServiceKind::AllDebrid => 300,
             ServiceKind::Premiumize => 60,
+            ServiceKind::DebridLink => 60,
         }
     }
 }
@@ -84,6 +90,7 @@ pub struct Services {
     pub rd: realdebrid::Endpoints,
     pub ad: Url,
     pub pm: Url,
+    pub dl: Url,
 }
 
 impl Default for Services {
@@ -92,6 +99,7 @@ impl Default for Services {
             rd: realdebrid::Endpoints::default(),
             ad: Url::parse(alldebrid::BASE).expect("constant"),
             pm: Url::parse(premiumize::BASE).expect("constant"),
+            dl: Url::parse("https://debrid-link.com/api/v2/").expect("constant"),
         }
     }
 }
@@ -103,6 +111,7 @@ impl Services {
             rd: realdebrid::Endpoints::at(base),
             ad: base.join("ad/").expect("relative"),
             pm: base.join("pm/api/").expect("relative"),
+            dl: base.join("dl/api/v2/").expect("relative"),
         }
     }
 }
@@ -442,6 +451,9 @@ impl Session {
                     max_connections: None,
                 }))
             }
+            ServiceKind::DebridLink => {
+                debridlink::direct(&self.http, &self.token(false).await?, link).await
+            }
             ServiceKind::Premiumize => {
                 let key = self.token(false).await?;
                 let d = match premiumize::direct(&self.http, &key, link).await {
@@ -577,6 +589,7 @@ impl Debrid {
             let list = match s.account.service {
                 ServiceKind::RealDebrid => realdebrid::domains(&s.http).await,
                 ServiceKind::AllDebrid => alldebrid::domains(&s.http).await,
+                ServiceKind::DebridLink => debridlink::domains(&s.http).await,
                 // Premiumize lists its services to signed-in accounts.
                 ServiceKind::Premiumize => match s.token(false).await {
                     Ok(t) => premiumize::domains(&s.http, &t).await,
@@ -667,6 +680,7 @@ async fn account_info(s: &Session) -> Result<AccountInfo, Fault> {
                 user: u.username,
             })
         }
+        ServiceKind::DebridLink => debridlink::account(&s.http, &s.token(false).await?).await,
         ServiceKind::Premiumize => {
             let a = premiumize::account(&s.http, &s.token(false).await?).await?;
             let left = a.premium_until.map(|t| t - now_unix()).filter(|l| *l > 0);
@@ -796,9 +810,9 @@ pub mod signin {
                     inner: Inner::Ad(p),
                 })
             }
-            ServiceKind::Premiumize => Err(Fault::Service(ServiceFault::Other(
-                "Premiumize signs in with its API key".into(),
-            ))),
+            ServiceKind::Premiumize | ServiceKind::DebridLink => Err(Fault::Service(
+                ServiceFault::Other(format!("{} signs in with its API key", service.name())),
+            )),
         }
     }
 
