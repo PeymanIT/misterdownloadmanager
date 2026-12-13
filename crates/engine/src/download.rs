@@ -548,6 +548,9 @@ fn scoped_headers(headers: &HeaderMap, from: &Url, to: &Url) -> HeaderMap {
             h.remove(name);
         }
     }
+    if from.origin() != to.origin() {
+        h.remove("x-api-key");
+    }
     h
 }
 
@@ -1501,7 +1504,19 @@ fn client(
         Some(_) => as_get.policy(),
         None => get_policy(),
     };
-    let builder = if route.is_any() {
+    let builder = if url.as_str().starts_with("https://api.subsource.net/api/v1/subtitles/") {
+        let origin = url.origin();
+        let route = route.clone();
+        builder.redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.url().origin() != origin {
+                return attempt.stop();
+            }
+            match net::check_url(&route, attempt.url()) {
+                Ok(()) => inner.redirect(attempt),
+                Err(error) => attempt.error(error),
+            }
+        }))
+    } else if route.is_any() {
         builder.redirect(inner)
     } else {
         let route = route.clone();

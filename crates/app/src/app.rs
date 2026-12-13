@@ -838,6 +838,24 @@ pub fn auth_headers(login: Option<&(String, String)>) -> HeaderMap {
     h
 }
 
+const SUBSOURCE_API: &str = "https://api.subsource.net/api/v1/subtitles/";
+
+fn subsource_download(page: &url::Url) -> Option<url::Url> {
+    if page.scheme() != "https"
+        || !matches!(page.host_str(), Some("subsource.net" | "www.subsource.net"))
+    {
+        return None;
+    }
+    let segments: Vec<_> = page.path_segments()?.collect();
+    let ["subtitle", _, _, id] = segments.as_slice() else {
+        return None;
+    };
+    if id.is_empty() || !id.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    url::Url::parse(&format!("{SUBSOURCE_API}{id}/download")).ok()
+}
+
 /// Seconds since local midnight (for queue schedules).
 fn seconds_now() -> u32 {
     use chrono::Timelike;
@@ -1339,9 +1357,24 @@ impl App {
     }
 
     /// The strip under the list: row counts, queue totals and current download activity.
-    fn status_strip(&self, ui: &Ui, o: Pos2, w: f32, h: f32, shown: usize) {
-        let p = ui.painter();
+    fn status_strip(&mut self, ui: &mut Ui, o: Pos2, w: f32, h: f32, shown: usize) {
         let top = o.y + h - STRIP_H;
+        let clipboard = crate::i18n::mark("Clipboard");
+        let box_x = o.x + 8.0;
+        let before = self.settings.clipboard_autostart;
+        winui::checkbox(
+            ui,
+            pos2(box_x, top + 3.0),
+            &mut self.settings.clipboard_autostart,
+            clipboard,
+            true,
+        )
+        .on_hover_text(crate::i18n::t("Offer to download links copied to the clipboard"));
+        if self.settings.clipboard_autostart != before {
+            self.clip_seen = None;
+            self.dirty = true;
+        }
+        let p = ui.painter();
         // Centred in the band it reads as: the strip and the 5 px gap above it, under the panes.
         let baseline = winui::baseline_in(top - 5.0, STRIP_H + 5.0);
         let n = shown as u64;
@@ -1365,7 +1398,7 @@ impl App {
                 egui::Color32::from_rgb(31, 83, 143),
             )
         };
-        let start = o.x + 8.0;
+        let start = winui::checkbox_caption_end(p, box_x, clipboard) + 12.0;
         let mut right_edge = o.x + w - 10.0;
         if right_edge <= start {
             return;
@@ -2591,6 +2624,16 @@ impl App {
             .then(|| url_login(url))
             .flatten();
         let mut headers = auth_headers(login.or(site_login.as_ref()).or(url_login.as_ref()));
+        if url.as_str().starts_with(SUBSOURCE_API)
+            && let Some((user, key)) = site_login.as_ref()
+            && user.eq_ignore_ascii_case("api-key")
+        {
+            headers.remove(AUTHORIZATION);
+            if let Ok(mut value) = HeaderValue::from_str(key.trim()) {
+                value.set_sensitive(true);
+                headers.insert("x-api-key", value);
+            }
+        }
         let post_type = context.post.as_ref().and(context.post_type.as_ref());
         let referer = context
             .referer
@@ -8481,8 +8524,15 @@ impl App {
                     self.gallery_dlg =
                         Some(crate::gallerydlg::GalleryDialog::new(dir, new.url.as_str()));
                 }
-                Outcome::Done(Single(new)) => {
+                Outcome::Done(Single(mut new)) => {
                     self.add_url = None;
+                    if let Some(api) = subsource_download(&new.url)
+                        && self.settings.site_login(&api).is_some_and(|(user, key)| {
+                            user.eq_ignore_ascii_case("api-key") && !key.trim().is_empty()
+                        })
+                    {
+                        new.url = api;
+                    }
                     let url = new.url.clone();
                     if self.duplicate_gate(&url, || {
                         Pending::Url(dialogs::NewUrl {

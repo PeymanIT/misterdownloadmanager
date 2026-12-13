@@ -904,9 +904,8 @@ impl FileInfo {
         let folder = crate::model::category_folder(category, &downloads, &dirs);
         let save_as = display_path(&mdm_engine::naming::destination(&folder, &name));
         let (probe, info) = match from_browser {
-            Some(file_name) => (
-                Arc::new(Mutex::new(None)),
-                Some(Ok(ProbeInfo {
+            Some(file_name) => {
+                let info = ProbeInfo {
                     final_url: context
                         .final_url
                         .as_deref()
@@ -916,8 +915,33 @@ impl FileInfo {
                     file_name,
                     // The browser had the answer: nothing was asked of the server here.
                     server: None,
-                })),
-            ),
+                };
+                let slot = Arc::new(Mutex::new(None));
+                if info.size.is_none() && request.opts.post.is_none() {
+                    let output = slot.clone();
+                    let ctx = ctx.clone();
+                    let url = new.url.clone();
+                    let headers = request.headers.clone();
+                    let opts = request.opts.clone();
+                    rt.spawn(async move {
+                        let mut info = info;
+                        // Preserve the browser's metadata even if the server cannot supply a size.
+                        info.size = tokio::time::timeout(
+                            std::time::Duration::from_secs(4),
+                            mdm_engine::probe_size(url, headers, &opts),
+                        )
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .flatten();
+                        *output.lock().unwrap() = Some(Ok((info, None)));
+                        ctx.request_repaint();
+                    });
+                    (slot, None)
+                } else {
+                    (slot, Some(Ok(info)))
+                }
+            }
             None => (start_probe(rt, ctx, &new.url, &request), None),
         };
         FileInfo {
