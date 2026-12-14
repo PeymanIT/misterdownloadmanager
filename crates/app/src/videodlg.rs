@@ -15,6 +15,11 @@ use crate::winui::{self, ButtonKind, r, text};
 
 type Slot<T> = Arc<Mutex<Option<Result<T, String>>>>;
 
+enum PageLookup {
+    Resolved(Looked),
+    Embedded(Vec<mdm_tools::playlist::Entry>),
+}
+
 /// What Download Now or Later adds: a video, or a playlist's (#69).
 pub enum VideoOut {
     One(VideoAdd),
@@ -52,7 +57,7 @@ pub struct VideoDialog {
     from_browser: String,
     folder: String,
     name: String,
-    lookup: Option<Slot<Looked>>,
+    lookup: Option<Slot<PageLookup>>,
     /// The yt-dlp and the browser's context the look-up ran with (a list is listed with them).
     looking: Option<(PathBuf, mdm_tools::proc::FromBrowser)>,
     /// The page is a playlist or a channel: its videos (#69).
@@ -317,15 +322,33 @@ impl VideoDialog {
         if let Some(res) = looked {
             self.lookup = None;
             match res {
-                Ok(Looked::Video(v)) => self.set_video(v),
-                Ok(Looked::List(l)) => {
+                Ok(PageLookup::Resolved(Looked::Video(v))) => self.set_video(v),
+                Ok(PageLookup::Resolved(Looked::List(l))) => {
                     if let Some((exe, browser)) = self.looking.take() {
                         self.list = Some(crate::playlistdlg::PlaylistView::start(
                             &exe,
                             &self.looked_up,
                             browser,
                             l,
+                            Vec::new(),
                         ));
+                    }
+                }
+                Ok(PageLookup::Embedded(entries)) => {
+                    if let Some((exe, browser)) = self.looking.take() {
+                        let list = mdm_tools::resolve::ListPage {
+                            title: crate::i18n::t("Videos on this page").to_owned(),
+                            total: Some(entries.len() as u64),
+                        };
+                        let view = crate::playlistdlg::PlaylistView::start(
+                            &exe,
+                            &self.looked_up,
+                            browser,
+                            list,
+                            entries,
+                        );
+                        view.check_sizes(rt, ctx);
+                        self.list = Some(view);
                     }
                 }
                 Err(e) => {
@@ -527,7 +550,7 @@ impl VideoDialog {
         {
             // A typed or pasted address too (#359); the box shows what is looked up.
             self.page = mdm_tools::pages::video_address(self.page.trim());
-            let slot: Slot<Looked> = Arc::new(Mutex::new(None));
+            let slot: Slot<PageLookup> = Arc::new(Mutex::new(None));
             let (out, exe, page, ctx, rt) = (
                 slot.clone(),
                 tool.exe.clone(),
@@ -547,7 +570,12 @@ impl VideoDialog {
                 {
                     v.set_size(size);
                 }
-                *out.lock().unwrap() = Some(res);
+                let result = res.map(PageLookup::Resolved).or_else(|error| {
+                    rt.block_on(embedded_aparat(&page))
+                        .map(PageLookup::Embedded)
+                        .ok_or(error)
+                });
+                *out.lock().unwrap() = Some(result);
                 ctx.request_repaint();
             });
             self.lookup = Some(slot);
@@ -1078,6 +1106,70 @@ pub fn from_browser(c: &mdm_ipc::Command) -> mdm_tools::proc::FromBrowser {
         cookies: c.cookies.clone(),
         jar: c.cookie_jar.clone(),
     }
+}
+
+async fn embedded_aparat(page: &str) -> Option<Vec<mdm_tools::playlist::Entry>> {
+    let url = url::Url::parse(page).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let client = mdm_engine::http_client(&crate::settings::own_net(), &url).ok()?;
+    let mut response = client
+        .get(url)
+        .timeout(std::time::Duration::from_secs(8))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    let base = response.url().clone();
+    let mut html = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if html.len() + chunk.len() > 4 * 1024 * 1024 {
+            return None;
+        }
+        html.extend_from_slice(&chunk);
+    }
+    let frames =
+        regex::Regex::new(r#"(?i)<iframe\b[^>]*\s(?:src|data-src)\s*=\s*(?:"([^"]+)"|'([^']+)')"#)
+            .expect("iframe source pattern");
+    let mut seen = std::collections::HashSet::new();
+    let mut entries = Vec::new();
+    for frame in frames.captures_iter(&String::from_utf8_lossy(&html)) {
+        let Some(src) = frame.get(1).or_else(|| frame.get(2)) else {
+            continue;
+        };
+        let Ok(url) = base.join(src.as_str().trim()) else {
+            continue;
+        };
+        if !matches!(url.scheme(), "http" | "https")
+            || !matches!(url.host_str(), Some("aparat.com" | "www.aparat.com"))
+        {
+            continue;
+        }
+        let Some((id, _)) = url
+            .path()
+            .strip_prefix("/video/video/embed/videohash/")
+            .map(|path| path.split_once('/').unwrap_or((path, "")))
+        else {
+            continue;
+        };
+        if id.is_empty()
+            || !id.bytes().all(|c| c.is_ascii_alphanumeric())
+            || !seen.insert(id.to_owned())
+        {
+            continue;
+        }
+        let index = entries.len() as u64 + 1;
+        entries.push(mdm_tools::playlist::Entry {
+            index,
+            url: format!("https://www.aparat.com/v/{id}"),
+            title: format!("Aparat {id}"),
+            duration: None,
+            unavailable: false,
+        });
+    }
+    (!entries.is_empty()).then_some(entries)
 }
 
 /// The size the server says for a plain file at `page`, asked as the browser would (its Referer,

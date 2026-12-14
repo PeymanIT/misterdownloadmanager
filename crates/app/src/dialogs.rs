@@ -917,7 +917,13 @@ impl FileInfo {
                     server: None,
                 };
                 let slot = Arc::new(Mutex::new(None));
-                if info.size.is_none() && request.opts.post.is_none() {
+                let aparat = context.video_page.is_some()
+                    && new.url.host_str() == Some("www.aparat.com")
+                    && new.url.path().starts_with("/v/");
+                if info.size.is_none()
+                    && request.opts.post.is_none()
+                    && (context.video_page.is_none() || aparat)
+                {
                     let output = slot.clone();
                     let ctx = ctx.clone();
                     let url = new.url.clone();
@@ -926,14 +932,21 @@ impl FileInfo {
                     rt.spawn(async move {
                         let mut info = info;
                         // Preserve the browser's metadata even if the server cannot supply a size.
-                        info.size = tokio::time::timeout(
-                            std::time::Duration::from_secs(4),
-                            mdm_engine::probe_size(url, headers, &opts),
-                        )
-                        .await
-                        .ok()
-                        .and_then(Result::ok)
-                        .flatten();
+                        info.size = if aparat {
+                            crate::playlistdlg::aparat_sizes(url.as_str(), &opts)
+                                .await
+                                .and_then(|variants| variants.into_iter().max())
+                                .map(|(_, size)| size)
+                        } else {
+                            tokio::time::timeout(
+                                std::time::Duration::from_secs(4),
+                                mdm_engine::probe_size(url, headers, &opts),
+                            )
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .flatten()
+                        };
                         *output.lock().unwrap() = Some(Ok((info, None)));
                         ctx.request_repaint();
                     });
@@ -1482,7 +1495,17 @@ impl FileInfo {
                     Some(Ok(pi)) => (
                         // i18n: a download's size is not known (the server didn't say)
                         pi.size
-                            .map_or(crate::i18n::t("unknown").to_owned(), dialog_size),
+                            .map_or(crate::i18n::t("unknown").to_owned(), |size| {
+                                let shown = dialog_size(size);
+                                if self.context.video_page.as_deref() == Some(self.url.as_str())
+                                    && self.url.host_str() == Some("www.aparat.com")
+                                    && self.context.size.is_none()
+                                {
+                                    format!("~{shown}")
+                                } else {
+                                    shown
+                                }
+                            }),
                         None,
                     ),
                     // i18n: in Download File Info, where the size goes: the address didn't answer

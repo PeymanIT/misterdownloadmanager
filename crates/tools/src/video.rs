@@ -314,6 +314,54 @@ fn relaxed(selector: &str) -> Option<String> {
 ///
 /// Whenever it is given up, yt-dlp's whole job is ended (#79).
 #[allow(clippy::too_many_arguments)]
+/// Resolve the public player's current HLS URL when an Aparat video starts.
+/// The manifest URL is temporary, so the queue keeps the stable video page.
+fn aparat_stream(page: &str) -> Option<String> {
+    let url = url::Url::parse(page).ok()?;
+    if url.scheme() != "https" || !matches!(url.host_str(), Some("aparat.com" | "www.aparat.com")) {
+        return None;
+    }
+    let id = url.path().strip_prefix("/v/")?.trim_end_matches('/');
+    if id.is_empty() || !id.bytes().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    #[derive(serde::Deserialize)]
+    struct Response {
+        data: Video,
+    }
+    #[derive(serde::Deserialize)]
+    struct Video {
+        hls_link: url::Url,
+    }
+    let api = url::Url::parse(&format!("https://www.aparat.com/api/v0/videos/{id}")).ok()?;
+    let opts = mdm_engine::Options {
+        proxy: proc::helper_proxy(),
+        ..Default::default()
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    let stream = runtime.block_on(async {
+        let client = mdm_engine::http_client(&opts, &api).ok()?;
+        let response = client
+            .get(api)
+            .timeout(std::time::Duration::from_secs(8))
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?;
+        let bytes = response.bytes().await.ok()?;
+        let response: Response = serde_json::from_slice(&bytes).ok()?;
+        Some(response.data.hls_link)
+    })?;
+    (stream.scheme() == "https"
+        && stream.host_str() == Some("www.aparat.com")
+        && stream.path().ends_with("/manifest.m3u8"))
+    .then(|| stream.to_string())
+}
+
 fn supervise(
     exe: &Path,
     url: &str,
@@ -945,9 +993,10 @@ impl VideoJob {
                 let _cookies = cookies;
                 // A panic in here must not leave the download "running" forever.
                 let run = std::panic::AssertUnwindSafe(|| {
+                    let stream = aparat_stream(&url);
                     supervise(
                         &exe,
-                        &url,
+                        stream.as_deref().unwrap_or(&url),
                         &ours,
                         &theirs,
                         &progress,

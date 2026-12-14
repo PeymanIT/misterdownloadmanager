@@ -8,6 +8,7 @@
 //! asked first; and the app adds them in batches (App::add_playlist).
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use egui::{Pos2, Ui, pos2};
 use mdm_tools::playlist::{Entry, Listing, PAGE};
@@ -43,8 +44,62 @@ struct Pick {
 
 /// The heights offered, as "Up to …p": each video at that height, or the best below it.
 const HEIGHTS: [u32; 6] = [2160, 1440, 1080, 720, 480, 360];
-/// The one chosen at first: Up to 1080p.
-const DEFAULT_PICK: usize = 3;
+/// The one chosen at first: Best quality.
+const DEFAULT_PICK: usize = 0;
+
+type StreamSizes = Arc<Mutex<Vec<Option<Vec<(u32, u64)>>>>>;
+
+pub(crate) async fn aparat_sizes(
+    page: &str,
+    opts: &mdm_engine::Options,
+) -> Option<Vec<(u32, u64)>> {
+    let url = url::Url::parse(page).ok()?;
+    let id = url.path().strip_prefix("/v/")?;
+    if url.host_str() != Some("www.aparat.com")
+        || !id.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    let api = url.join(&format!("/api/v0/videos/{id}")).ok()?;
+    let client = mdm_engine::http_client(opts, &api).ok()?;
+    let body = client
+        .get(api)
+        .timeout(std::time::Duration::from_secs(8))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .bytes()
+        .await
+        .ok()?;
+    let reply: serde_json::Value = serde_json::from_slice(&body).ok()?;
+    let data = &reply["data"];
+    let duration = data["duration"]
+        .as_f64()
+        .or_else(|| data["duration"].as_str()?.parse().ok())
+        .filter(|d| d.is_finite() && *d > 0.0)?;
+    let manifest = data["manifest"].as_str()?;
+    Some(
+        manifest
+            .lines()
+            .filter_map(|line| {
+                let fields = line.strip_prefix("#EXT-X-STREAM-INF:")?;
+                let field = |key| {
+                    fields
+                        .split(',')
+                        .find_map(|part| part.trim().strip_prefix(key))
+                };
+                let height = field("RESOLUTION=")?.split_once('x')?.1.parse().ok()?;
+                let bitrate: f64 = field("AVERAGE-BANDWIDTH=")
+                    .or_else(|| field("BANDWIDTH="))?
+                    .parse()
+                    .ok()?;
+                Some((height, (bitrate * duration / 8.0) as u64))
+            })
+            .collect(),
+    )
+}
 
 fn picks(merge: bool) -> Vec<Pick> {
     let mut out = vec![Pick {
@@ -122,6 +177,7 @@ pub struct PlaylistView {
     capped: bool,
     entries: Vec<Entry>,
     checked: Vec<bool>,
+    sizes: StreamSizes,
     chosen: usize,
     rows: winui::RowList,
     pick: usize,
@@ -137,6 +193,7 @@ impl PlaylistView {
         page: &str,
         browser: mdm_tools::proc::FromBrowser,
         list: ListPage,
+        embedded: Vec<Entry>,
     ) -> Self {
         let mut v = PlaylistView {
             exe: exe.to_owned(),
@@ -151,6 +208,7 @@ impl PlaylistView {
             capped: false,
             entries: Vec::new(),
             checked: Vec::new(),
+            sizes: Default::default(),
             chosen: 0,
             rows: Default::default(),
             pick: DEFAULT_PICK,
@@ -158,8 +216,43 @@ impl PlaylistView {
             error: None,
             confirm: None,
         };
-        v.list_from(1);
+        if embedded.is_empty() {
+            v.list_from(1);
+        } else {
+            v.checked = vec![true; embedded.len()];
+            v.chosen = embedded.len();
+            v.entries = embedded;
+        }
         v
+    }
+
+    pub fn check_sizes(&self, rt: &tokio::runtime::Handle, ctx: &egui::Context) {
+        *self.sizes.lock().unwrap() = vec![None; self.entries.len()];
+        let slots = Arc::new(tokio::sync::Semaphore::new(4));
+        let opts = crate::settings::own_net();
+        for (index, entry) in self.entries.iter().enumerate() {
+            let (page, slots, sizes, ctx, opts) = (
+                entry.url.clone(),
+                slots.clone(),
+                Arc::downgrade(&self.sizes),
+                ctx.clone(),
+                opts.clone(),
+            );
+            rt.spawn(async move {
+                let Ok(_permit) = slots.acquire().await else {
+                    return;
+                };
+                if sizes.strong_count() == 0 {
+                    return;
+                }
+                if let Some(size) = aparat_sizes(&page, &opts).await
+                    && let Some(sizes) = sizes.upgrade()
+                {
+                    sizes.lock().unwrap()[index] = Some(size);
+                    ctx.request_repaint();
+                }
+            });
+        }
     }
 
     /// A listed playlist without yt-dlp or the network (`/show video-playlist`: the window's
@@ -212,6 +305,7 @@ impl PlaylistView {
             ext: picks[pick].ext,
             error: None,
             confirm: None,
+            sizes: Default::default(),
         }
     }
 
@@ -415,13 +509,26 @@ impl PlaylistView {
         // i18n: what a screen reader calls the list of a playlist's videos
         self.rows.name = crate::i18n::t("Videos");
         let (entries, checked) = (&self.entries, &self.checked);
+        let sizes = self.sizes.lock().unwrap();
+        let limit = if self.pick == 0 {
+            Some(u32::MAX)
+        } else {
+            HEIGHTS.get(self.pick - 1).copied()
+        };
+        winui::text_right(
+            ui.painter(),
+            o.x + 468.0,
+            o.y + 104.0,
+            crate::i18n::t("Size"),
+            winui::TEXT(),
+        );
         // Each video after the icon of the file it will give (the quality chosen's type).
         let file = format!("video.{}", self.ext);
         let mut toggle = None;
         let ev = winui::row_list(
             ui,
             "playlist-rows",
-            r(o, 11.0, 94.0, 478.0, 120.0),
+            r(o, 11.0, 108.0, 478.0, 106.0),
             n,
             17.0,
             &mut self.rows,
@@ -449,6 +556,20 @@ impl PlaylistView {
                     look.ink
                 };
                 let len_w = winui::text_width(clip, &len);
+                let size = sizes
+                    .get(i)
+                    .and_then(Option::as_ref)
+                    .zip(limit)
+                    .and_then(|(variants, limit)| {
+                        variants
+                            .iter()
+                            .filter(|(height, _)| *height <= limit)
+                            .max_by_key(|(height, bytes)| (*height, *bytes))
+                    })
+                    .map_or_else(
+                        || "—".to_owned(),
+                        |(_, bytes)| format!("~{}", mdm_engine::disk::human(*bytes)),
+                    );
                 let name = crate::i18n::isolate(&e.title);
                 let kind = crate::fileicons::Kind::File(&file);
                 crate::fileicons::paint_at(ui, clip, kind, pos2(glyph.x + 18.0, row.top()), 16.0);
@@ -459,10 +580,11 @@ impl PlaylistView {
                     row.top() + 12.0,
                     &name,
                     ink,
-                    row.right() - 10.0 - len_w - 10.0,
+                    row.right() - 94.0 - len_w - 10.0,
                     ("playlist-title", i),
                 );
-                winui::text_right(clip, row.right() - 6.0, row.top() + 12.0, &len, ink);
+                winui::text_right(clip, row.right() - 94.0, row.top() + 12.0, &len, ink);
+                winui::text_right(clip, row.right() - 6.0, row.top() + 12.0, &size, ink);
             },
         );
         if let Some(i) = ev.space.or(ev.double_clicked) {
@@ -672,16 +794,14 @@ mod tests {
     fn qualities_for_a_list() {
         let m = picks(true);
         assert_eq!(m[0].selector, "bv*+ba/b");
-        assert_eq!(
-            m[DEFAULT_PICK].selector,
-            "bv*[height<=1080]+ba/b[height<=1080]"
-        );
+        assert_eq!(m[3].selector, "bv*[height<=1080]+ba/b[height<=1080]");
         assert!(m.iter().any(|p| p.selector == "mp3:320" && p.ext == "mp3"));
         assert!(m.iter().any(|p| p.selector == "ba"));
         assert!(m.iter().any(|p| p.selector == "opus:" && p.ext == "opus"));
         assert!(m.iter().any(|p| p.selector == "flac:" && p.ext == "flac"));
         let plain = picks(false);
-        assert_eq!(plain[DEFAULT_PICK].selector, "b[height<=1080]");
+        assert_eq!(plain[DEFAULT_PICK].selector, "b");
+        assert_eq!(plain[3].selector, "b[height<=1080]");
         assert!(!plain.iter().any(|p| p.selector.starts_with("mp3:")));
         assert!(!plain.iter().any(|p| p.ext == "opus" || p.ext == "flac"));
     }

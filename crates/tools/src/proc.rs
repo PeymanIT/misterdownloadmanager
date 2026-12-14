@@ -236,6 +236,10 @@ pub fn cookie_trouble(line: &str) -> bool {
 static PROXY: std::sync::RwLock<mdm_engine::Proxy> =
     std::sync::RwLock::new(mdm_engine::Proxy::None);
 
+pub(crate) fn helper_proxy() -> mdm_engine::Proxy {
+    PROXY.read().unwrap().clone()
+}
+
 /// The proxy every helper run goes through (the app's setting).
 pub fn set_proxy(proxy: mdm_engine::Proxy) {
     if *PROXY.read().unwrap() != proxy {

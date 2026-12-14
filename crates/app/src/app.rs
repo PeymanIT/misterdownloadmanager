@@ -815,6 +815,25 @@ fn drive_file_behind_player(cmd: &ipc::Command) -> Option<String> {
 }
 
 /// Direct files from the browser's video button use the regular download engine.
+fn aparat_player_page(stream: &url::Url, referer: Option<&str>) -> Option<url::Url> {
+    let host = stream.host_str()?;
+    if stream.scheme() != "https"
+        || !host.ends_with(".cdn.asset.aparat.com")
+        || !stream.path().ends_with(".m3u8")
+    {
+        return None;
+    }
+    let frame = url::Url::parse(referer?).ok()?;
+    if !matches!(frame.host_str(), Some("www.aparat.com" | "aparat.com")) {
+        return None;
+    }
+    let id = frame.path().strip_prefix("/video/video/embed/videohash/")?.split('/').next()?;
+    if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        return None;
+    }
+    url::Url::parse(&format!("https://www.aparat.com/v/{id}")).ok()
+}
+
 fn is_direct_player_video(address: &str) -> bool {
     let Ok(url) = url::Url::parse(address) else {
         return false;
@@ -1655,6 +1674,14 @@ impl App {
         );
         self.name_guessed(id, fi.name_guessed());
         self.set_direct(id, fi.direct);
+        if fi.context.video_page.as_deref() == Some(fi.url.as_str())
+            && let Some(item) = self.item(id)
+        {
+            item.video = Some(model::VideoSpec {
+                selector: "b".into(),
+                subs: Default::default(),
+            });
+        }
         self.selection.set(id);
         if matches!(start, Start::Now) {
             // Later: the answer is closed (its download starts some other time).
@@ -1673,6 +1700,9 @@ impl App {
     /// Info": once the address answered (name and size known) and its folder exists, the
     /// download starts behind the dialog; the dialog's answer then keeps, moves or drops it.
     fn start_early(&mut self, fi: &mut FileInfo) {
+        if fi.context.video_page.as_deref() == Some(fi.url.as_str()) {
+            return;
+        }
         if !self.settings.start_immediately || fi.early.is_some() || !fi.probed() {
             return;
         }
@@ -2464,17 +2494,23 @@ impl App {
             // Keep the original URL (including its signature), Referer and cookies.
             cmd.url = cmd.video_page.take();
         }
-        // The browser's download button over a video: the Download video window, looking the
-        // page up at once.
-        if let Some(page) = cmd.video_page.as_deref() {
+        // The browser button targets one video. Manifests use the video engine to save the
+        // media, while Download File Info provides the ordinary destination and Start/Later.
+        if let Some(url) = cmd.video_page.as_deref().and_then(|page| url::Url::parse(page).ok())
+            .filter(|url| matches!(url.scheme(), "http" | "https"))
+        {
             self.show_window(ctx);
-            let dir = self.settings.category_dir(Category::Video, &self.downloads);
-            crate::videodlg::refresh_ytdlp(&self.rt);
-            let page = page.to_owned();
-            self.video_dlg = Some(
-                crate::videodlg::VideoDialog::for_page(dir, &page, cmd)
-                    .with_subs(self.settings.video_subs.clone()),
-            );
+            let url = if let Some(page) = aparat_player_page(&url, cmd.referer.as_deref()) {
+                cmd.cookies = None; // The CDN's unscoped cookie header is not for the player site.
+                page
+            } else {
+                url
+            };
+            cmd.video_page = Some(url.to_string());
+            let title = cmd.video_title.as_deref().filter(|title| !title.trim().is_empty())
+                .unwrap_or("video");
+            cmd.name = Some(format!("{}.mp4", mdm_engine::naming::sanitize(title)));
+            self.open_file_info(dialogs::NewUrl { url, login: None }, cmd, ctx);
             return;
         }
         // Its menu: never on this site.
@@ -3382,22 +3418,35 @@ impl App {
         let Some(text) = text.filter(|t| Some(t) != before.as_ref()) else {
             return;
         };
-        let urls = crate::batch::clipboard_urls(&text);
-        let Some(url) = urls.iter().find(|url| {
+        let mut urls = crate::batch::clipboard_urls(&text);
+        let mut eligible = false;
+        for url in &mut urls {
+            if let Some(api) = self.configured_subsource_download(url) {
+                *url = api;
+                eligible = true;
+            }
             let name = mdm_engine::naming::file_name(None, url);
-            self.settings.clipboard_type(&name)
-        }) else {
+            eligible |= self.settings.clipboard_type(&name)
+                || self.settings.site_login(url).is_some();
+        }
+        if !eligible {
             return;
-        };
+        }
         if urls.len() > 1 {
             self.offer_clipboard_batch(urls);
-        } else if text.split_whitespace().count() == 1 {
+        } else if let Some(url) = urls.pop().filter(|_| text.split_whitespace().count() == 1) {
             let cmd = ipc::Command {
                 url: Some(url.to_string()),
                 ..Default::default()
             };
             self.handle_command(cmd, ctx);
         }
+    }
+
+    fn configured_subsource_download(&self, page: &url::Url) -> Option<url::Url> {
+        let api = subsource_download(page)?;
+        let (user, key) = self.settings.site_login(&api)?;
+        (user.eq_ignore_ascii_case("api-key") && !key.trim().is_empty()).then_some(api)
     }
 
     fn offer_clipboard_batch(&mut self, urls: Vec<url::Url>) {
@@ -3737,16 +3786,21 @@ impl App {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "video".into());
         let _ = std::fs::create_dir_all(&folder);
+        let fresh_page = aparat_player_page(&item.url, item.context.referer.as_deref());
+        let mut browser = crate::videodlg::from_browser(&item.context);
+        if fresh_page.is_some() {
+            browser.cookies = None;
+        }
         let started = mdm_tools::video::VideoJob::start(
             &tool.exe,
-            item.url.as_str(),
+            fresh_page.as_ref().unwrap_or(&item.url).as_str(),
             &spec.selector,
             &folder,
             &stem,
             rate,
             ffmpeg.as_ref().map(|f| f.exe.as_path()),
             item.size,
-            &crate::videodlg::from_browser(&item.context),
+            &browser,
             &spec.subs,
         );
         match started {
@@ -8526,11 +8580,7 @@ impl App {
                 }
                 Outcome::Done(Single(mut new)) => {
                     self.add_url = None;
-                    if let Some(api) = subsource_download(&new.url)
-                        && self.settings.site_login(&api).is_some_and(|(user, key)| {
-                            user.eq_ignore_ascii_case("api-key") && !key.trim().is_empty()
-                        })
-                    {
+                    if let Some(api) = self.configured_subsource_download(&new.url) {
                         new.url = api;
                     }
                     let url = new.url.clone();
