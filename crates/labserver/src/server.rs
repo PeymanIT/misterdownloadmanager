@@ -543,6 +543,9 @@ impl LabServer {
             .route("/pm/api/account/info", get(debrid::pm_account))
             .route("/pm/api/services/list", get(debrid::pm_services))
             .route("/pm/api/transfer/directdl", post(debrid::pm_directdl))
+            .route("/dl/api/v2/account/infos", get(debrid::dl_account))
+            .route("/dl/api/v2/downloader/hosts", get(debrid::dl_hosts))
+            .route("/dl/api/v2/downloader/add", post(debrid::dl_add))
             // A fake Mega-Debrid.
             .route("/md/api.php", post(debrid::md_api))
             // Torrents through the fake services (#44, `debrid_torrents`).

@@ -620,6 +620,8 @@ enum Cmd {
     Redownload,
     /// Move the file or rename it (right-click, Ctrl+M).
     MoveRename,
+    CopyUrls,
+    DownloadsArchive,
     /// Categories right-click (D-021): Add category, Properties, Delete (the user's only).
     AddCategory,
     CategoryProps(Category),
@@ -1844,9 +1846,19 @@ struct Relocating {
     error: Option<String>,
 }
 
+struct WaitingSize {
+    id: u64,
+    url: url::Url,
+    result: tokio::sync::oneshot::Receiver<Option<u64>>,
+}
+
 pub struct App {
     rt: tokio::runtime::Handle,
     items: Vec<Item>,
+    download_archive: Option<crate::download_archive::Archive>,
+    waiting_sizes: Vec<WaitingSize>,
+    next_size_check: Option<Instant>,
+    size_checks_tried: HashMap<u64, url::Url>,
     next_id: u64,
     /// The list's selection (several downloads, Ctrl / Shift).
     selection: crate::selection::Selection,
@@ -2905,6 +2917,59 @@ fn browser_jar(
     Some(std::sync::Arc::new(jar))
 }
 
+fn is_direct_player_video(address: &str) -> bool {
+    let Ok(url) = url::Url::parse(address) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https")
+        && url.path().rsplit_once('.').is_some_and(|(_, ext)| {
+            ["mp4", "m4v", "webm", "mov", "mkv", "ogv"]
+                .iter()
+                .any(|kind| ext.eq_ignore_ascii_case(kind))
+        })
+}
+
+fn aparat_player_page(stream: &url::Url, referer: Option<&str>) -> Option<url::Url> {
+    let host = stream.host_str()?;
+    if stream.scheme() != "https"
+        || !host.ends_with(".cdn.asset.aparat.com")
+        || !stream.path().ends_with(".m3u8")
+    {
+        return None;
+    }
+    let frame = url::Url::parse(referer?).ok()?;
+    if !matches!(frame.host_str(), Some("www.aparat.com" | "aparat.com")) {
+        return None;
+    }
+    let id = frame
+        .path()
+        .strip_prefix("/video/video/embed/videohash/")?
+        .split('/')
+        .next()?;
+    if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        return None;
+    }
+    url::Url::parse(&format!("https://www.aparat.com/v/{id}")).ok()
+}
+
+const SUBSOURCE_API: &str = "https://api.subsource.net/api/v1/subtitles/";
+
+fn subsource_download(page: &url::Url) -> Option<url::Url> {
+    if page.scheme() != "https"
+        || !matches!(page.host_str(), Some("subsource.net" | "www.subsource.net"))
+    {
+        return None;
+    }
+    let segments: Vec<_> = page.path_segments()?.collect();
+    let ["subtitle", _, _, id] = segments.as_slice() else {
+        return None;
+    };
+    if id.is_empty() || !id.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    url::Url::parse(&format!("{SUBSOURCE_API}{id}/download")).ok()
+}
+
 pub fn auth_headers(login: Option<&(String, String)>) -> HeaderMap {
     let mut h = HeaderMap::new();
     if let Some((user, pass)) = login {
@@ -3007,7 +3072,16 @@ fn sort_key(it: &Item, col: usize, queued: bool, asc: bool) -> (f64, String) {
             }),
             String::new(),
         ),
-        list::SAVE_TO => (0.0, it.save_folder().display().to_string().to_lowercase()),
+        list::SAVE_TO => (
+            0.0,
+            it.move_when_done
+                .as_deref()
+                .and_then(std::path::Path::parent)
+                .unwrap_or_else(|| it.save_folder())
+                .display()
+                .to_string()
+                .to_lowercase(),
+        ),
         // Unmeasured downloads (`None`) always sort to the bottom in both directions.
         list::DURATION => (
             it.active_ms().map_or(
@@ -3266,6 +3340,10 @@ impl App {
         App {
             rt,
             items,
+            download_archive: None,
+            waiting_sizes: Vec::new(),
+            next_size_check: None,
+            size_checks_tried: HashMap::new(),
             next_id,
             selection: Default::default(),
             view,
@@ -3728,9 +3806,25 @@ impl App {
 
     /// The strip under the list: how many downloads are shown and selected, how many run and
     /// how fast in all (beyond IDM, which has no status bar).
-    fn status_strip(&self, ui: &Ui, o: Pos2, w: f32, h: f32, shown: usize) {
-        let p = ui.painter();
+    fn status_strip(&mut self, ui: &mut Ui, o: Pos2, w: f32, h: f32, shown: usize) {
         let top = o.y + h - STRIP_H;
+        let caption = crate::i18n::mark("Clipboard");
+        let x = o.x + 8.0;
+        let before = self.settings.clipboard_autostart;
+        winui::checkbox(
+            ui,
+            pos2(x, top + 3.0),
+            &mut self.settings.clipboard_autostart,
+            caption,
+            true,
+        )
+        .on_hover_text(crate::i18n::t(
+            "Offer to download links copied to the clipboard",
+        ));
+        if before != self.settings.clipboard_autostart {
+            self.dirty = true;
+        }
+        let p = ui.painter();
         // Centred in the band it reads as: the strip and the 5 px gap above it, under the panes.
         let baseline = winui::baseline_in(top - 5.0, STRIP_H + 5.0);
         let n = shown as u64;
@@ -3740,6 +3834,8 @@ impl App {
             left += "   ";
             left += &crate::i18n::tn(selected, "{n} selected", "{n} selected");
         }
+        left.push_str("   ·   ");
+        left.push_str(&self.queue_summary());
         let right = self.strip_right(p, w);
         // For screen readers, a status bar of what it says (#1190), read with the reader's status
         // bar key (NVDA+End); not a Tab stop, as Windows' status bars aren't. Made first, under
@@ -3760,19 +3856,105 @@ impl App {
             true,
             None,
         );
-        winui::fit(
-            ui,
-            p,
-            o.x + 8.0,
-            baseline,
-            &left,
-            winui::MUTED(),
-            o.x + w / 2.0,
-            "strip-left",
-        );
-        if let Some(right) = right {
-            winui::text_right(p, o.x + w - 10.0, baseline, &right, winui::MUTED());
+        let font = egui::FontId::monospace(crate::theme::metrics().font_body);
+        let (ink, activity_ink) = if crate::theme::dark_surface() {
+            (
+                egui::Color32::from_rgb(151, 228, 211),
+                egui::Color32::from_rgb(161, 207, 255),
+            )
+        } else {
+            (
+                egui::Color32::from_rgb(14, 88, 74),
+                egui::Color32::from_rgb(31, 83, 143),
+            )
+        };
+        let start = winui::checkbox_caption_end(p, x, caption) + 12.0;
+        let mut right_edge = o.x + w - 10.0;
+        if right_edge <= start {
+            return;
         }
+        if let Some(right) = right {
+            let visible = winui::ellipsize(p, &font, &right, right_edge - start);
+            let width = winui::text_width_font(p, font.clone(), &visible);
+            let rect = winui::text_font(
+                p,
+                font.clone(),
+                right_edge - width,
+                baseline,
+                &visible,
+                activity_ink,
+            );
+            if visible != right {
+                winui::full_on_hover(ui, rect, "strip-activity", &right);
+            }
+            right_edge -= width + 12.0;
+        }
+        if right_edge > start {
+            let visible = winui::ellipsize(p, &font, &left, right_edge - start);
+            let rect = winui::text_font(p, font, start, baseline, &visible, ink);
+            if visible != left {
+                winui::full_on_hover(ui, rect, "strip-left", &left);
+            }
+        }
+    }
+
+    fn queue_summary(&self) -> String {
+        use crate::i18n::{fmt, integer, t, tn};
+        let queued: std::collections::HashSet<_> = self
+            .queues
+            .iter()
+            .flat_map(|q| q.items.iter().copied())
+            .collect();
+        let queued = self
+            .items
+            .iter()
+            .filter(|item| queued.contains(&item.id))
+            .count() as u64;
+        let mut completed = 0u64;
+        let mut total = 0u64;
+        let mut downloaded = 0u64;
+        let mut left = 0u64;
+        let mut unknown = 0u64;
+        for item in &self.items {
+            if item.status == Status::Complete {
+                completed += 1;
+                let size = item.size.unwrap_or(item.downloaded);
+                total = total.saturating_add(size);
+                downloaded = downloaded.saturating_add(size);
+            } else {
+                downloaded = downloaded.saturating_add(item.downloaded);
+                if let Some(size) = item.size {
+                    let size = size.max(item.downloaded);
+                    total = total.saturating_add(size);
+                    left = left.saturating_add(size - item.downloaded);
+                } else {
+                    total = total.saturating_add(item.downloaded);
+                    unknown += 1;
+                }
+            }
+        }
+        let count = self.items.len() as u64;
+        let amount = |files, bytes| {
+            fmt(
+                t("{files} files / {size}"),
+                &[("files", &integer(files)), ("size", &model::size(bytes))],
+            )
+        };
+        let mut summary = fmt(
+            t("{queued} · Total: {total} · Downloaded: {downloaded} · Left: {left}"),
+            &[
+                ("queued", &tn(queued, "{n} queued file", "{n} queued files")),
+                ("total", &amount(count, total)),
+                ("downloaded", &amount(completed, downloaded)),
+                ("left", &amount(count - completed, left)),
+            ],
+        );
+        if unknown > 0 {
+            summary.push_str(" (");
+            summary.push_str(&tn(unknown, "{n} unknown size", "{n} unknown sizes"));
+            summary.push(')');
+        }
+        summary
     }
 
     /// The status strip's right side, in its half of `w` (`p` measures): a list file Import is
@@ -3968,7 +4150,14 @@ impl App {
                 .as_ref()
                 .map_or(String::new(), |t| model::rate(t.up_speed)),
             // A path reads left to right in any window, as Explorer's address bar shows it.
-            list::SAVE_TO => crate::i18n::ltr(&it.save_folder().display().to_string()),
+            list::SAVE_TO => crate::i18n::ltr(
+                &it.move_when_done
+                    .as_deref()
+                    .and_then(std::path::Path::parent)
+                    .unwrap_or_else(|| it.save_folder())
+                    .display()
+                    .to_string(),
+            ),
             list::DURATION => it.duration_text(),
             list::AVG_SPEED => it.average_rate_text(),
             _ => String::new(),
@@ -4137,6 +4326,13 @@ impl App {
         self.number_at_start(id);
         if let Some(item) = self.item(id) {
             item.replace_file = fi.replaces();
+            if fi.context.video_page.as_deref() == Some(fi.url.as_str()) {
+                item.video = Some(model::VideoSpec {
+                    selector: "b".into(),
+                    external_subs: fi.context.external_subs.clone(),
+                    ..Default::default()
+                });
+            }
         }
         self.selection.set(id);
         if !fi.once_certs.is_empty() {
@@ -4211,6 +4407,9 @@ impl App {
     /// Options → Downloads → "Start downloading immediately while displaying Download File    /// Info": once the address answered (name and size known) and its folder exists, the
     /// download starts behind the dialog; the dialog's answer then keeps, moves or drops it.
     fn start_early(&mut self, fi: &mut FileInfo) {
+        if fi.context.video_page.as_deref() == Some(fi.url.as_str()) {
+            return;
+        }
         // On a phone nothing downloads before the user says so (#2202): its data may be
         // metered, and the sheet's Start download and Download later would mislead.
         if !EARLY_START {
@@ -6344,11 +6543,42 @@ impl App {
         }
         // The button over a video that plays a plain file (#703): downloaded as any file, at
         // once and without a window (its page the referrer), as Download File Info's Start would.
-        if cmd.video_direct
+        if (cmd.video_direct
+            || (cmd.video_part_from.is_none()
+                && cmd
+                    .video_page
+                    .as_deref()
+                    .is_some_and(is_direct_player_video)))
             && let Some(file) = cmd.video_page.take()
         {
             cmd.url = Some(file);
-            cmd.silent = true;
+            cmd.silent = !self.settings.show_start_dialog;
+        }
+        if cmd.video_part_from.is_none()
+            && let Some(stream) = cmd
+                .video_page
+                .as_deref()
+                .and_then(|page| url::Url::parse(page).ok())
+            && let Some(page) = aparat_player_page(&stream, cmd.referer.as_deref())
+        {
+            self.show_for_dialog(ctx);
+            cmd.cookies = None;
+            cmd.video_page = Some(page.to_string());
+            let title = cmd
+                .video_title
+                .as_deref()
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or("video");
+            cmd.name = Some(format!("{}.mp4", mdm_engine::naming::sanitize(title)));
+            self.open_file_info(
+                dialogs::NewUrl {
+                    url: page,
+                    login: None,
+                },
+                cmd,
+                ctx,
+            );
+            return;
         }
         // The browser's download button over a video: the Download video window, looking the
         // page up at once. The main window stays where it is (hidden, minimized): only the
@@ -6614,6 +6844,16 @@ impl App {
         } else {
             auth_headers(login)
         };
+        if url.as_str().starts_with(SUBSOURCE_API)
+            && let Some((user, key)) = site_login.as_ref()
+            && user.eq_ignore_ascii_case("api-key")
+        {
+            headers.remove(AUTHORIZATION);
+            if let Ok(mut value) = HeaderValue::from_str(key.trim()) {
+                value.set_sensitive(true);
+                headers.insert("x-api-key", value);
+            }
+        }
         let post_type = context.post.as_ref().and(context.post_type.as_ref());
         let referer = context
             .referer
@@ -7710,6 +7950,10 @@ impl App {
     /// Delete only takes the downloads off the list, never their files; Shift+Delete still asks,
     /// as nothing leaves the disk unasked (#1563). Running downloads are left alone.
     fn ask_delete(&mut self, ids: Vec<u64>, files: bool) {
+        self.ask_delete_kind(ids, files, false);
+    }
+
+    fn ask_delete_kind(&mut self, ids: Vec<u64>, files: bool, completed_only: bool) {
         // A phone: a sheet with the choice about the files, then Undo (phonedl.rs).
         if phone::active(&self.ui_ctx) {
             return self.phone_ask_delete(ids);
@@ -7719,7 +7963,17 @@ impl App {
             .filter_map(|id| self.items.iter().find(|i| i.id == *id && i.live.is_none()))
             .collect();
         let Some(first) = gone.first() else { return };
-        if self.settings.confirm_delete || files {
+        let confirm = if completed_only {
+            self.settings.confirm_delete_completed
+        } else {
+            self.settings.confirm_delete
+        };
+        let remembered_files = if completed_only {
+            self.settings.delete_completed_files_too
+        } else {
+            self.settings.delete_files_too
+        };
+        if confirm || files {
             let unfinished_choice = gone
                 .iter()
                 .all(|i| i.status != Status::Complete)
@@ -7752,13 +8006,15 @@ impl App {
                 finished,
             );
             question.binned = to_bin.len() as u64;
+            question.completed_only = completed_only;
+            question.files |= remembered_files;
             question.to_bin = to_bin;
             question.for_good = self.settings.delete_for_good;
             question.weighed = weighed.iter().map(|i| i.id).collect();
             self.confirm_delete = Some(question);
         } else {
             let ids: Vec<u64> = gone.into_iter().map(|i| i.id).collect();
-            self.remove_downloads(&ids, false);
+            self.remove_downloads(&ids, remembered_files);
         }
     }
 
@@ -7793,7 +8049,13 @@ impl App {
             ),
         );
         if dont_show {
-            self.settings.confirm_delete = false;
+            if question.completed_only {
+                self.settings.confirm_delete_completed = false;
+                self.settings.delete_completed_files_too = files;
+            } else {
+                self.settings.confirm_delete = false;
+                self.settings.delete_files_too = files;
+            }
         }
         self.dirty = true;
     }
@@ -7805,7 +8067,7 @@ impl App {
             .filter(|i| i.status == Status::Complete)
             .map(|i| i.id)
             .collect();
-        self.ask_delete(done, false);
+        self.ask_delete_kind(done, false, true);
     }
 
     /// Delete Missing (#2574): every finished download (not one moved away, none running) whose
@@ -8670,9 +8932,32 @@ impl App {
         // and made one address of a copied list (#709). They are for Tasks → Add batch download
         // from clipboard.
         if text.contains(char::is_whitespace) {
+            if self.settings.clipboard_autostart
+                && let crate::clipbatch::Clip::Links(mut links) =
+                    crate::clipbatch::read(Some(&text))
+                && links.len() > 1
+            {
+                let mut offers_download = false;
+                for link in &mut links {
+                    let Ok(mut url) = url::Url::parse(&link.url) else {
+                        continue;
+                    };
+                    if let Some(page) = self.configured_subsource_download(&url) {
+                        link.url = page.to_string();
+                        url = page;
+                        offers_download = true;
+                    }
+                    let name = mdm_engine::naming::file_name(None, &url);
+                    offers_download |= self.settings.clipboard_type(&name)
+                        || self.settings.site_login(&url).is_some();
+                }
+                if offers_download && self.hold.busy().is_none() {
+                    self.show_import(links, crate::i18n::t("Clipboard").into());
+                }
+            }
             return;
         }
-        let Some((text, url)) = copied_address(text) else {
+        let Some((mut text, mut url)) = copied_address(text) else {
             return;
         };
         // Not offered when this edition doesn't download from its site (edition.rs).
@@ -8709,8 +8994,17 @@ impl App {
         if !self.settings.clipboard_autostart {
             return;
         }
+        let subsource = self.configured_subsource_download(&url);
+        if let Some(api) = &subsource {
+            url = api.clone();
+            text = url.to_string();
+        }
         let name = mdm_engine::naming::file_name(None, &url);
-        if mdm_engine::supported(&url) && self.settings.clipboard_type(&name) {
+        if mdm_engine::supported(&url)
+            && (subsource.is_some()
+                || self.settings.site_login(&url).is_some()
+                || self.settings.clipboard_type(&name))
+        {
             // Already in the list, finished or not: not offered again (#2666), quietly. A link
             // copied again is more often shared or pasted somewhere than wanted twice; Add URL
             // still takes it, and asks what to do with the duplicate as Options says.
@@ -9270,6 +9564,13 @@ impl App {
             ));
             return;
         }
+        if item.live.is_some() {
+            if item.engine_file() {
+                item.move_when_done = (target != item.dest).then_some(target);
+                self.dirty = true;
+            }
+            return;
+        }
         if target == item.dest {
             return;
         }
@@ -9719,6 +10020,19 @@ impl App {
     fn poll_moves(&mut self) {
         for out in self.mover.take() {
             self.apply_move(out);
+        }
+        let moves: Vec<_> = self
+            .items
+            .iter()
+            .filter(|item| item.status == Status::Complete && !self.mover.is_moving(item.id))
+            .filter_map(|item| Some((item.id, item.move_when_done.clone()?)))
+            .collect();
+        for (id, target) in moves {
+            if let Some(item) = self.item(id) {
+                item.move_when_done = None;
+                self.dirty = true;
+            }
+            self.start_move(id, target);
         }
     }
 
@@ -10628,9 +10942,10 @@ impl App {
             .preloaded
             .take()
             .filter(|p| p.slot.born().elapsed() < crate::videolookup::TTL);
+        let video_page = aparat_player_page(&item.url, item.context.referer.as_deref());
         let started = mdm_tools::video::VideoJob::start_with(
             &tool.exe,
-            item.url.as_str(),
+            video_page.as_ref().unwrap_or(&item.url).as_str(),
             &spec.selector,
             &folder,
             &stem,
@@ -13882,6 +14197,12 @@ impl App {
                 }
             }
             Cmd::DeleteCompleted => self.delete_completed(),
+            Cmd::DownloadsArchive => {
+                let archive = self
+                    .download_archive
+                    .get_or_insert_with(|| crate::download_archive::Archive::new(&self.items, ctx));
+                archive.open = true;
+            }
             Cmd::DeleteMissing => self.delete_missing(ctx),
             Cmd::StartQueue(q) => self.start_queue(q),
             Cmd::StopQueue(q) => self.stop_queue(q),
@@ -14368,6 +14689,16 @@ impl App {
                 self.options = self.options.take().map(|o| o.with_send_to());
                 self.raise_options = true;
             }
+            Cmd::CopyUrls => {
+                let urls: Vec<_> = self
+                    .chosen(target)
+                    .into_iter()
+                    .map(|item| item.url.as_str())
+                    .collect();
+                if !urls.is_empty() {
+                    crate::copy_text(ctx, urls.join("\n"));
+                }
+            }
             Cmd::TorrentCopyMagnet => {
                 // With its trackers, from the .torrent kept for it; else the list's address.
                 let found = target.and_then(|id| self.items.iter().find(|i| i.id == id));
@@ -14620,6 +14951,80 @@ impl App {
     }
 
     /// Pull engine progress into the rows; open "Download complete" when one finishes.
+    fn check_waiting_sizes(&mut self, ctx: &egui::Context) {
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        self.waiting_sizes
+            .retain_mut(|check| match check.result.try_recv() {
+                Ok(Some(size)) => {
+                    if let Some(item) = self.items.iter_mut().find(|item| item.id == check.id)
+                        && item.url == check.url
+                        && item.status == Status::Queued
+                        && item.live.is_none()
+                        && item.size.is_none()
+                    {
+                        item.size = Some(size);
+                        self.dirty = true;
+                    }
+                    false
+                }
+                Ok(None) | Err(TryRecvError::Closed) => false,
+                Err(TryRecvError::Empty) => true,
+            });
+        if self.waiting_sizes.len() >= 2 {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(next) = self.next_size_check
+            && next > now
+        {
+            ctx.request_repaint_after(next - now);
+            return;
+        }
+        let Some(item) = self.items.iter().find(|item| {
+            item.status == Status::Queued
+                && item.live.is_none()
+                && item.size.is_none()
+                && item.video.is_none()
+                && item.gallery.is_none()
+                && item.torrent.is_none()
+                && item.remote.is_none()
+                && item.context.post.is_none()
+                && mdm_engine::supported(&item.url)
+                && self.size_checks_tried.get(&item.id) != Some(&item.url)
+        }) else {
+            return;
+        };
+        let id = item.id;
+        let url = item.url.clone();
+        self.size_checks_tried.insert(id, url.clone());
+        // Never trigger an account's paid/unlock action or a browser-only proxy in the background.
+        if self
+            .settings
+            .browser_proxy_refused(&url, &item.context)
+            .is_some()
+        {
+            ctx.request_repaint();
+            return;
+        }
+        let mut parts = self.request_parts(&url, item.login.as_ref(), &item.context, true);
+        parts.opts.unlocker = None;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.waiting_sizes.push(WaitingSize {
+            id,
+            url: url.clone(),
+            result: rx,
+        });
+        self.next_size_check = Some(now + Duration::from_millis(250));
+        ctx.request_repaint_after(Duration::from_millis(250));
+        let ctx = ctx.clone();
+        self.rt.spawn(async move {
+            let size = mdm_engine::probe_size(url, parts.headers, &parts.opts).await;
+            let _ = tx.send(size);
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        });
+    }
+
     fn poll(&mut self, ctx: &egui::Context) {
         self.poll_moves();
         self.poll_part_moves();
@@ -14677,6 +15082,16 @@ impl App {
         failed.extend(self.healed(ctx));
         failed.extend(self.relocated(ctx));
         self.record_stats(&finished, &failed);
+        if !finished.is_empty() {
+            let archive = self
+                .download_archive
+                .get_or_insert_with(|| crate::download_archive::Archive::new(&self.items, ctx));
+            archive.record(
+                finished
+                    .iter()
+                    .filter_map(|id| self.items.iter().find(|item| item.id == *id)),
+            );
+        }
         for id in &finished {
             self.heal_retry.remove(id);
             self.interactive_starts.remove(id);
@@ -14835,12 +15250,12 @@ impl App {
         }
         if any_live {
             if crate::renderer::on_processor() {
-                // Drawn on the processor (WARP, llvmpipe): once a second, on a tick of both
+                // Drawn on the processor (WARP, llvmpipe): five times a second, on a tick of both
                 // clocks below (#2637).
                 ctx.request_repaint_after(model::until_on_processor_tick(now));
             } else {
-                // The list redraws as its progress clock ticks (every 250 ms), not a fixed
-                // 250 ms after this frame: a figure read on one tick is never left waiting
+                // The list redraws as its progress clock ticks (every 100 ms), not a fixed
+                // 100 ms after this frame: a figure read on one tick is never left waiting
                 // for the next tick after the one it missed (#1441).
                 ctx.request_repaint_after(model::until_progress_tick(now));
                 // The speeds shown change on their own clock (#1176): a frame as it ticks.
@@ -15653,6 +16068,7 @@ impl App {
                 Sep,
                 // i18n: menu item: opens the Statistics window (how much, how fast and from where MDM downloaded)
                 I("Stat&istics...", Cmd::Statistics, true, false),
+                I("Downloads Archive", Cmd::DownloadsArchive, true, false),
                 I("&Options", Cmd::Options, true, false),
             ],
             3 => vec![
@@ -16423,7 +16839,8 @@ impl App {
             .collect();
         let open = self.settings.double_click_open;
         // Several selected: enabled when one of them can go; the others are said to stay (#333).
-        let movable = chosen.iter().any(|i| can_move(i));
+        let movable = chosen.iter().any(|i| can_move(i))
+            || (chosen.len() == 1 && it.is_some_and(|i| i.live.is_some() && i.engine_file()));
         let redo = it.is_some_and(|i| self.can_redownload(i.id));
         let extractable = chosen.iter().any(|i| {
             i.status == Status::Complete
@@ -16460,6 +16877,7 @@ impl App {
             ),
             Sep,
             I("Move/Rename (Ctrl-M)", Cmd::MoveRename, movable, false),
+            I("Copy URLs to Clipboard", Cmd::CopyUrls, any, false),
             Sep,
             // i18n: verb: download the file again from the start
             I("Redownload", Cmd::Redownload, redo, false),
@@ -17857,7 +18275,21 @@ impl App {
     /// would make two downloads of it by mistake); one already waiting isn't waited for twice.
     /// The same for the browser's hand-over of the same file under a new address (#3107: a
     /// file host that signs each click's address anew, [`crate::freshlink::same_file`]).
-    fn open_file_info(&mut self, new: dialogs::NewUrl, context: ipc::Command, ctx: &egui::Context) {
+    fn configured_subsource_download(&self, page: &url::Url) -> Option<url::Url> {
+        let api = subsource_download(page)?;
+        let (user, key) = self.settings.site_login(&api)?;
+        (user.eq_ignore_ascii_case("api-key") && !key.trim().is_empty()).then_some(api)
+    }
+
+    fn open_file_info(
+        &mut self,
+        mut new: dialogs::NewUrl,
+        context: ipc::Command,
+        ctx: &egui::Context,
+    ) {
+        if let Some(api) = self.configured_subsource_download(&new.url) {
+            new.url = api;
+        }
         let offer = handed_over(&new.url, &context);
         let same = |url: &url::Url, cmd: &ipc::Command| {
             *url == new.url
@@ -19767,7 +20199,9 @@ impl App {
                     continue;
                 };
                 let host = crate::model::site_host(None, d.referer.as_deref(), url.as_str());
-                let category = Category::of_site(&name, host.as_deref());
+                let category = pk
+                    .category
+                    .unwrap_or_else(|| Category::of_site(&name, host.as_deref()));
                 let dir = if pk.folder.as_os_str().is_empty() {
                     self.settings.save_dir(category, &self.downloads)
                 } else {
@@ -20107,14 +20541,18 @@ impl App {
         let Some(item) = self.items.iter().find(|i| i.id == id) else {
             return;
         };
-        if let Some(why) = item.move_refused() {
+        if let Some(why) = item.move_refused()
+            && !(item.live.is_some() && item.engine_file())
+        {
             // Said, not silently ignored (F2, Ctrl+M on a download that can't move).
             self.notice = Some(cant_move_notice(why));
             return;
         }
         let title = crate::i18n::t("Move/Rename").to_owned();
         let from = item
-            .dest
+            .move_when_done
+            .as_ref()
+            .unwrap_or(&item.dest)
             .parent()
             .unwrap_or(std::path::Path::new("."))
             .to_path_buf();
@@ -20565,6 +21003,9 @@ impl App {
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(archive) = &mut self.download_archive {
+            archive.show(ctx);
+        }
         self.phone_dialogs(ctx);
         // The windows that come up by themselves wait while a full-screen app, a presentation or
         // the locked screen is on (#1773): the system asked, each such window below asks whether
@@ -20639,6 +21080,10 @@ impl App {
                     self.queue_pick_stops.clear();
                 }
                 Outcome::Done((q, start)) => {
+                    if d.dont_show {
+                        self.settings.queue_panel_later = false;
+                        self.dirty = true;
+                    }
                     // Download later, now that a queue is picked: what started behind Download
                     // File Info stops, its data kept for the queue to resume.
                     for id in std::mem::take(&mut self.queue_pick_stops) {
@@ -21494,6 +21939,11 @@ impl App {
                     match out {
                         crate::videodlg::VideoOut::One(add) => {
                             self.add_video_checked(*add, false);
+                        }
+                        crate::videodlg::VideoOut::Formats(adds) => {
+                            for add in adds {
+                                self.add_video_checked(add, false);
+                            }
                         }
                         crate::videodlg::VideoOut::Many(add) => self.add_playlist(*add),
                     }
@@ -22417,6 +22867,7 @@ impl App {
         self.apply_gone_looks(ctx);
         self.track_window_focus(ctx);
         self.poll_missing_scan();
+        self.check_waiting_sizes(ctx);
         self.poll(ctx);
         crate::crash::step(crate::crash::Step::RemoteTorrents);
         self.poll_remote_torrents();
@@ -25465,6 +25916,7 @@ mod mark_hook_tests {
         let found = crate::transfer::import(ef2);
         app.show_import(found.clone(), "list.ef2".into());
         let picked = crate::grabber::Picked {
+            category: None,
             name: "cdn.example.org".into(),
             folder: PathBuf::new(),
             password: None,
@@ -25514,6 +25966,7 @@ mod mark_hook_tests {
     /// Link grabber's ticked links as the window hands them over, by package.
     fn picked_of(app: &App) -> Vec<crate::grabber::Picked> {
         vec![crate::grabber::Picked {
+            category: None,
             name: "Various files".into(),
             folder: PathBuf::new(),
             password: None,
@@ -29288,10 +29741,16 @@ mod delete_tests {
         let mut app = app_from_052(items, false);
         let ctx = egui::Context::default();
         app.run(Cmd::DeleteCompleted, None, &ctx);
-        assert!(app.confirm_delete.is_none(), "not asked");
+        assert!(
+            asked(&app).completed_only,
+            "the legacy Delete setting does not hide Delete Completed"
+        );
+        assert!(!asked(&app).files);
+        app.confirmed_delete(false, true);
         assert_eq!(ids(&app), [3], "the finished rows went");
-        app.run(Cmd::Remove, Some(3), &ctx);
-        assert!(app.confirm_delete.is_none());
+        assert!(!app.settings.confirm_delete_completed);
+        assert!(!app.settings.confirm_delete);
+        app.delete(3);
         assert!(app.items.is_empty());
         assert!(app.deleter.finish(Duration::from_secs(10)));
         for f in &files {
@@ -29315,7 +29774,7 @@ mod delete_tests {
         assert!(!files[0].exists() && !files[1].exists());
         // The next Delete starts unticked again.
         app.run(Cmd::Remove, Some(3), &ctx);
-        assert!(!asked(&app).files, "the tick was not remembered");
+        assert!(asked(&app).files, "the separate Delete preference was kept");
         app.confirm_delete = None;
         assert!(files[2].exists());
     }

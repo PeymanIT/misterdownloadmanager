@@ -14,6 +14,7 @@
 //! (`ServiceKind`).
 
 pub mod alldebrid;
+mod debridlink;
 pub mod megadebrid;
 pub mod premiumize;
 pub mod realdebrid;
@@ -39,17 +40,19 @@ pub enum ServiceKind {
     Premiumize,
     TorBox,
     MegaDebrid,
+    DebridLink,
 }
 
 impl ServiceKind {
     /// Every service, in the order Options lists them: the most asked for first. Add an account
     /// starts on the first.
-    pub const ALL: [ServiceKind; 5] = [
+    pub const ALL: [ServiceKind; 6] = [
         ServiceKind::TorBox,
         ServiceKind::RealDebrid,
         ServiceKind::AllDebrid,
         ServiceKind::Premiumize,
         ServiceKind::MegaDebrid,
+        ServiceKind::DebridLink,
     ];
 
     /// The service's name, as it writes it (not translated).
@@ -60,6 +63,7 @@ impl ServiceKind {
             ServiceKind::Premiumize => "Premiumize",
             ServiceKind::TorBox => "TorBox",
             ServiceKind::MegaDebrid => "Mega-Debrid",
+            ServiceKind::DebridLink => "Debrid-Link",
         }
     }
 
@@ -70,6 +74,7 @@ impl ServiceKind {
             ServiceKind::AllDebrid => "https://alldebrid.com/apikeys",
             ServiceKind::Premiumize => "https://www.premiumize.me/account",
             ServiceKind::TorBox => "https://torbox.app/settings",
+            ServiceKind::DebridLink => "https://debrid-link.com/webapp/apikey",
             // Its "API Key" section, where an application (and its key) is made.
             ServiceKind::MegaDebrid => "https://www.mega-debrid.eu/index.php?page=profil",
         }
@@ -79,7 +84,10 @@ impl ServiceKind {
     /// TorBox's device code). Premiumize's needs a client registered by MDM's maintainer: its API
     /// key is pasted. Mega-Debrid has none: its user name and password, or its API key.
     pub fn signs_in_by_code(self) -> bool {
-        !matches!(self, ServiceKind::Premiumize | ServiceKind::MegaDebrid)
+        !matches!(
+            self,
+            ServiceKind::Premiumize | ServiceKind::MegaDebrid | ServiceKind::DebridLink
+        )
     }
 
     /// Whether it signs in with the user name and password (Mega-Debrid's `connectUser`), the
@@ -91,7 +99,7 @@ impl ServiceKind {
     /// Whether it downloads torrents for MDM (`torrents`). Mega-Debrid's torrent calls don't
     /// document the states a torrent goes through, nor its files' links: not yet.
     pub fn takes_magnets(self) -> bool {
-        !matches!(self, ServiceKind::MegaDebrid)
+        !matches!(self, ServiceKind::MegaDebrid | ServiceKind::DebridLink)
     }
 
     /// The requests a minute MDM allows itself (each service's published limit, halved or more:
@@ -104,7 +112,7 @@ impl ServiceKind {
         match self {
             ServiceKind::RealDebrid => 120,
             ServiceKind::AllDebrid => 300,
-            ServiceKind::Premiumize | ServiceKind::MegaDebrid => 60,
+            ServiceKind::Premiumize | ServiceKind::MegaDebrid | ServiceKind::DebridLink => 60,
             ServiceKind::TorBox => 120,
         }
     }
@@ -118,6 +126,7 @@ pub struct Services {
     pub pm: Url,
     pub tb: Url,
     pub md: Url,
+    pub dl: Url,
 }
 
 impl Default for Services {
@@ -128,6 +137,7 @@ impl Default for Services {
             pm: Url::parse(premiumize::BASE).expect("constant"),
             tb: Url::parse(torbox::BASE).expect("constant"),
             md: Url::parse(megadebrid::BASE).expect("constant"),
+            dl: Url::parse("https://debrid-link.com/api/v2/").expect("constant"),
         }
     }
 }
@@ -141,6 +151,7 @@ impl Services {
             pm: base.join("pm/api/").expect("relative"),
             tb: base.join("tb/v1/api/").expect("relative"),
             md: base.join("md/api.php").expect("relative"),
+            dl: base.join("dl/api/v2/").expect("relative"),
         }
     }
 }
@@ -531,6 +542,9 @@ impl Session {
                     headers: Default::default(),
                 }))
             }
+            ServiceKind::DebridLink => {
+                debridlink::direct(&self.http, &self.token(None).await?, link).await
+            }
             ServiceKind::Premiumize => {
                 let key = self.token(None).await?;
                 let d = match premiumize::direct(&self.http, &key, link).await {
@@ -753,6 +767,7 @@ impl Debrid {
             let list = match s.account.service {
                 ServiceKind::RealDebrid => realdebrid::domains(&s.http).await,
                 ServiceKind::AllDebrid => alldebrid::domains(&s.http).await,
+                ServiceKind::DebridLink => debridlink::domains(&s.http).await,
                 // Premiumize lists its services to signed-in accounts.
                 ServiceKind::Premiumize => match s.token(None).await {
                     Ok(t) => premiumize::domains(&s.http, &t).await,
@@ -858,6 +873,7 @@ async fn account_info(s: &Session) -> Result<AccountInfo, Fault> {
                 user: u.username,
             })
         }
+        ServiceKind::DebridLink => debridlink::account(&s.http, &s.token(None).await?).await,
         ServiceKind::Premiumize => {
             let a = premiumize::account(&s.http, &s.token(None).await?).await?;
             let left = a.premium_until.map(|t| t - now_unix()).filter(|l| *l > 0);
@@ -1073,9 +1089,12 @@ pub mod signin {
                     inner: Inner::Tb(c),
                 })
             }
-            ServiceKind::Premiumize | ServiceKind::MegaDebrid => Err(Fault::Service(
-                ServiceFault::Other(format!("{} signs in with its API key", service.name())),
-            )),
+            ServiceKind::Premiumize | ServiceKind::MegaDebrid | ServiceKind::DebridLink => {
+                Err(Fault::Service(ServiceFault::Other(format!(
+                    "{} signs in with its API key",
+                    service.name()
+                ))))
+            }
         }
     }
 
@@ -1089,6 +1108,7 @@ pub mod signin {
             ServiceKind::Premiumize => "premiumize.me",
             ServiceKind::TorBox => "torbox.app",
             ServiceKind::MegaDebrid => "mega-debrid.eu",
+            ServiceKind::DebridLink => "debrid-link.com",
         };
         let ok = url::Url::parse(page).is_ok_and(|u| {
             u.scheme() == "https"

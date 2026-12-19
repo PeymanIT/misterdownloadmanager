@@ -35,6 +35,22 @@ pub fn read(text: Option<&str>) -> Clip {
     let Some(text) = text.filter(|t| !t.trim().is_empty()) else {
         return Clip::Empty;
     };
+    let normalized;
+    let text = if text.contains(r"\://") {
+        normalized = text
+            .lines()
+            .map(|line| {
+                line.trim_end()
+                    .trim_end_matches('\\')
+                    .replace(r"\://", "://")
+                    .replace(r"\_", "_")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        normalized.as_str()
+    } else {
+        text
+    };
     let mut found = crate::transfer::import(text);
     match found.len() {
         0 => Clip::NoLinks,
@@ -123,6 +139,18 @@ pub fn numbered(address: &str) -> Option<Pattern> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escaped_clipboard_batch_keeps_the_addresses_separate() {
+        let clip = read(Some(concat!(
+            "https\\://example.org/a\\_one.mp4\\\n",
+            "https\\://example.org/b.mp4"
+        )));
+        assert_eq!(
+            urls(&clip),
+            ["https://example.org/a_one.mp4", "https://example.org/b.mp4"]
+        );
+    }
 
     fn urls(clip: &Clip) -> Vec<&str> {
         match clip {

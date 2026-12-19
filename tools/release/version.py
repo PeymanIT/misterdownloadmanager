@@ -55,6 +55,11 @@ class Version:
     """A version in MDM's format (X.Y.Z or X.Y.Z-pre.N)."""
 
     def __init__(self, text: str):
+        self.revision = None
+        fork = re.fullmatch(r"([0-9]+\.[0-9]+\.[0-9]+)(?:\+fork\.|\.)([1-9][0-9]{0,3})", text)
+        if fork:
+            text = fork.group(1)
+            self.revision = int(fork.group(2))
         m = FORMAT.fullmatch(text)
         if not m:
             raise ValueError(f"{text!r} isn't a version MDM uses: X.Y.Z or X.Y.Z-pre.N "
@@ -70,12 +75,18 @@ class Version:
 
     @property
     def display(self) -> str:
+        if self.revision is not None:
+            return f"{self.base}.{self.revision}"
         return self.base if self.pre is None else f"{self.base}-pre.{self.pre}"
+
+    @property
+    def cargo(self) -> str:
+        return self.display if self.revision is None else f"{self.base}+fork.{self.revision}"
 
     def _numbers(self) -> tuple[int, ...]:
         """win4 and addon: a release's own three numbers; a pre's predecessor plus N."""
         if self.pre is None:
-            return (self.major, self.minor, self.patch)
+            return (self.major, self.minor, self.patch) + ((self.revision,) if self.revision is not None else ())
         if self.patch:
             before = (self.major, self.minor, self.patch - 1)
         elif self.minor:
@@ -86,7 +97,7 @@ class Version:
 
     def forms(self) -> dict[str, str | int | None]:
         numbers = self._numbers()
-        tilde = self.base if self.pre is None else f"{self.base}~pre.{self.pre}"
+        tilde = self.display if self.pre is None else f"{self.base}~pre.{self.pre}"
         return {
             "display": self.display,
             "base": self.base,
@@ -97,7 +108,7 @@ class Version:
             "deb": tilde,
             "rpm": tilde,
             "addon": ".".join(map(str, numbers)),
-            "addon_name": None if self.pre is None else self.display,
+            "addon_name": None if self.pre is None and self.revision is None else self.display,
         }
 
 
@@ -176,7 +187,7 @@ def check(root: Path, tag: str | None) -> list[str]:
     except ValueError as e:
         return [f"Cargo.toml: {e}"]
     errors = [f"Cargo.lock: {e} (Cargo.toml says {v.display}; run `cargo update --workspace`)"
-              for e in lock_disagrees(root, v.display)]
+              for e in lock_disagrees(root, v.cargo)]
     if tag is not None:
         try:
             Version(tag[1:] if tag.startswith("v") else "")
@@ -199,7 +210,7 @@ def set_version(root: Path, new: str, *, lock: bool = True) -> str:
     m = LINE.search(text)
     if not m:
         raise SystemExit("no [workspace.package] version in Cargo.toml")
-    path.write_bytes((text[: m.start(1)] + v.display + text[m.end(1):]).encode("utf-8"))
+    path.write_bytes((text[: m.start(1)] + v.cargo + text[m.end(1):]).encode("utf-8"))
     if lock:
         subprocess.run(["cargo", "update", "--workspace", "--offline"], cwd=root, check=True)
     return v.display

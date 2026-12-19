@@ -299,6 +299,7 @@ pub struct Grabbed {
 
 /// A package's ticked links, as the window hands them over.
 pub struct Picked {
+    pub category: Option<Category>,
     pub name: String,
     pub folder: PathBuf,
     pub password: Option<String>,
@@ -334,6 +335,7 @@ pub struct Grabber {
     pub packages: Vec<Package>,
     pub links: Vec<Link>,
     source: String,
+    category: Option<Category>,
     rows: winui::RowList,
     pub hide_pages: bool,
     /// "Hide images located on this web page" (#1781): ticked again by each list that brings
@@ -405,6 +407,7 @@ impl Grabber {
             packages: Vec::new(),
             links: Vec::new(),
             source: String::new(),
+            category: None,
             rows: Default::default(),
             hide_pages,
             hide_images: true,
@@ -718,9 +721,9 @@ impl Grabber {
         }
         for (k, s) in seen.into_iter().enumerate() {
             let Some(s) = s else { continue };
-            let first = s.first.unwrap_or(Category::General);
+            let first = self.category.or(s.first).unwrap_or(Category::General);
             // With one folder for every download, every package's is General's (#1973).
-            let folder = if s.one || self.one_folder {
+            let folder = if s.one || self.one_folder || self.category.is_some() {
                 crate::model::save_folder(first, self.one_folder, &self.downloads, &self.dirs)
                     .display()
                     .to_string()
@@ -973,6 +976,7 @@ impl Grabber {
             .zip(by_package)
             .filter_map(|(p, links)| {
                 (!links.is_empty()).then(|| Picked {
+                    category: self.category,
                     name: p.name.clone(),
                     folder: PathBuf::from(p.folder.trim()),
                     password: Some(p.password.clone()).filter(|s| !s.is_empty()),
@@ -1468,6 +1472,13 @@ impl Grabber {
                         }
                         Row::Link(i) => {
                             let l = &links[i];
+                            winui::text_right(
+                                clip,
+                                row.left() + 35.0,
+                                top + 13.0,
+                                &crate::i18n::integer((i + 1) as u64),
+                                look.ink,
+                            );
                             let glyph = pos2(row.left() + 40.0, top + 2.0);
                             let mut on = l.on;
                             let size = l.size.map(crate::dialogs::dialog_size).unwrap_or_default();
@@ -1824,16 +1835,35 @@ impl Grabber {
         };
         let name_w = if phone { right - bx } else { pw_x - 12.0 - bx };
         let named = winui::edit_light(ui, r(o, bx, 345.0, name_w, 23.0), name, enabled, false);
-        label(ui, pw_x, pw_y + 15.0, pw_label, pbx - 4.0);
-        let pw = winui::password_light(ui, r(o, pbx, pw_y, right - pbx, 23.0), password, enabled);
-        // i18n: what a screen reader calls Link grabber's password box
-        let pw_name = crate::i18n::t("Archive password");
-        ui.ctx().accesskit_node_builder(pw.id, |n| {
-            n.set_label(pw_name);
-            // UI Automation's id: tools tell the one password box apart by it (its name is
-            // not read out to them).
-            n.set_author_id("grabber-password");
-        });
+        let previous_category = self.category;
+        let editing_password = if !phone && self.source == crate::i18n::t("Clipboard") {
+            let categories = Category::all();
+            let labels: Vec<_> = categories.iter().map(|cat| cat.label()).collect();
+            let mut choices = vec![crate::i18n::t("Automatic category")];
+            choices.extend(labels.iter().map(|label| crate::i18n::t(label)));
+            let selected = categories
+                .iter()
+                .position(|cat| Some(*cat) == self.category)
+                .map_or(0, |index| index + 1);
+            let field = r(o, pw_x, pw_y, right - pw_x, 23.0);
+            if let Some(index) =
+                winui::combo_light(ui, field, &choices, selected, enabled, "clipboard-category")
+            {
+                self.category = index
+                    .checked_sub(1)
+                    .and_then(|index| categories.get(index).copied());
+            }
+            false
+        } else {
+            label(ui, pw_x, pw_y + 15.0, pw_label, pbx - 4.0);
+            let pw =
+                winui::password_light(ui, r(o, pbx, pw_y, right - pbx, 23.0), password, enabled);
+            ui.ctx().accesskit_node_builder(pw.id, |node| {
+                node.set_label(crate::i18n::t("Archive password"));
+                node.set_author_id("grabber-password");
+            });
+            pw.has_focus()
+        };
         // Row 2: the folder, and Browse.
         label(ui, 21.0, 391.0 + s, folder_label, bx - 4.0);
         // i18n: verb: choose a folder
@@ -1885,7 +1915,7 @@ impl Grabber {
             *folder = dir.display().to_string();
             chose = true;
         }
-        self.editing = named.has_focus() || typed.has_focus() || pw.has_focus();
+        self.editing = named.has_focus() || typed.has_focus() || editing_password;
         // Row 3: what becomes of its archives.
         let was = *extract;
         // i18n: Link grabber check box: extract the package's archives once they are downloaded
@@ -1919,6 +1949,9 @@ impl Grabber {
             let pk = &mut self.packages[self.current];
             pk.folder_set |= typed.changed() || chose;
             pk.extract_set |= was != extract_now;
+        }
+        if self.category != previous_category {
+            self.settle(&(0..self.packages.len()).collect::<Vec<_>>());
         }
     }
 }

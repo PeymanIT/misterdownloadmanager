@@ -24,6 +24,7 @@ mod deferred_rename;
 mod deleter;
 mod derive;
 mod dialogs;
+mod download_archive;
 mod diskwatch;
 mod dropread;
 mod droptarget;

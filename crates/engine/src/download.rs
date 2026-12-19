@@ -970,6 +970,9 @@ impl From<disk::Refusal> for Error {
 /// hosts (`sites::same_party`: a Drive link's cookies go to Drive's file host).
 pub(crate) fn scoped_headers(headers: &HeaderMap, from: &Url, to: &Url) -> HeaderMap {
     let mut h = headers.clone();
+    if from.origin() != to.origin() {
+        h.remove("x-api-key");
+    }
     let same_host = (from.host_str() == to.host_str()
         && from.port_or_known_default() == to.port_or_known_default())
         || sites::same_party(from, to);
@@ -1380,6 +1383,69 @@ pub async fn probe_kept(
     }
 }
 
+/// Read metadata without saving the body or retrying a browser's form submission.
+pub async fn probe_size(url: Url, headers: HeaderMap, opts: &Options) -> Option<u64> {
+    if opts.post.is_some() {
+        return None;
+    }
+    let cancel = CancellationToken::new();
+    let server = crate::hosts::server_of(&url);
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        crate::hosts::wait_rate_limit(&server).await;
+        probe_kept_with(url, headers, opts, true, &cancel).await
+    })
+    .await
+    .ok()?;
+    match result {
+        Ok((info, _, _)) if !info.web_page => info.size,
+        Err(Error::Throttled(StatusCode::TOO_MANY_REQUESTS, after)) => {
+            crate::hosts::rate_limited(&server, after);
+            None
+        }
+        _ => None,
+    }
+}
+
+async fn range_total(
+    client: &Client,
+    original: &Head,
+    headers: &HeaderMap,
+    opts: &Options,
+) -> Option<u64> {
+    let mut headers = headers.clone();
+    headers.insert(header::RANGE, HeaderValue::from_static("bytes=0-0"));
+    let probe = tokio::time::timeout(
+        Duration::from_secs(2),
+        build(
+            client,
+            original.url.clone(),
+            None,
+            &headers,
+            opts.site_agent(),
+            opts.cookie_jar.as_deref(),
+        )
+        .send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if probe.status() != StatusCode::PARTIAL_CONTENT || probe.url() != &original.url {
+        return None;
+    }
+    for name in [header::ETAG, header::LAST_MODIFIED] {
+        if let (Some(first), Some(second)) =
+            (original.headers.get(&name), probe.headers().get(&name))
+            && first != second
+        {
+            return None;
+        }
+    }
+    match parse_content_range(probe.headers()).ok()? {
+        (0, end, Some(total)) if end < total => Some(total),
+        _ => None,
+    }
+}
+
 /// One look at `url` (`probe_kept`), without asking where the browser's download ended.
 async fn look_at(
     url: Url,
@@ -1728,7 +1794,7 @@ async fn probe_kept_with(
     // Whichever connection it came through, the browser-like one too (#954).
     seen.answered(&head);
     let final_url = head.url.clone();
-    let (size, from_zero) = match head.status {
+    let (mut size, from_zero) = match head.status {
         StatusCode::PARTIAL_CONTENT => {
             let (start, _, total) = parse_content_range(&head.headers)?;
             (total, start == 0)
@@ -1736,6 +1802,15 @@ async fn probe_kept_with(
         StatusCode::OK => (head.len, true),
         _ => (head.len, false),
     };
+    if size.is_none()
+        && !range_zero
+        && from_zero
+        && browser.is_none()
+        && opts.post.is_none()
+        && !is_web_page(&head.headers)
+    {
+        size = range_total(&client, &head, &headers, opts).await;
+    }
     // No larger than a page where the browser's file is larger than any (#1460): said here, before
     // anything is saved.
     if let Some(sent) = size {
@@ -3128,6 +3203,21 @@ fn client_with(
         Some(_) => as_get.policy(),
         None => get_policy(),
     };
+    let inner = if url
+        .as_str()
+        .starts_with("https://api.subsource.net/api/v1/subtitles/")
+    {
+        let origin = url.origin();
+        reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.url().origin() != origin {
+                attempt.stop()
+            } else {
+                inner.redirect(attempt)
+            }
+        })
+    } else {
+        inner
+    };
     // The download's cookie jar (#1540) answers every request that carries no Cookie of its
     // own (each one `build` makes, each redirect) and keeps what each answer sets; it hears of
     // every address a redirect left, for its rule that nothing goes from https down to http.
@@ -3573,7 +3663,7 @@ async fn run_fresh(
         opts.max_connections = opts.max_connections.min(cap);
     }
     let preempt_after = (ttfb * PREEMPT_TTFB).max(PREEMPT_MIN);
-    let size = match head.status {
+    let mut size = match head.status {
         StatusCode::OK => head.len,
         // Some servers answer partially even without Range; accept it if it starts at 0.
         StatusCode::PARTIAL_CONTENT => match parse_content_range(&head.headers)? {
@@ -3582,6 +3672,18 @@ async fn run_fresh(
         },
         s => return Err(Error::Status(s)),
     };
+    if size.is_none() && head.status == StatusCode::OK && browser.is_none() && opts.post.is_none() {
+        size = cancellable(cancel, async {
+            Ok(range_total(&client0, &head, &headers, &opts).await)
+        })
+        .await?;
+        if let Some(total) = size {
+            shared.event(format!(
+                "Range probe: 206 Partial Content, size {}",
+                disk::human(total)
+            ));
+        }
+    }
     let ranges = if head.status == StatusCode::PARTIAL_CONTENT {
         RANGES_YES
     } else {
@@ -6573,13 +6675,21 @@ where
     let mut busy = Busy::default();
     let mut since = None;
     loop {
+        cancellable(cancel, async {
+            crate::hosts::wait_rate_limit(server).await;
+            Ok(())
+        })
+        .await?;
         let asked = std::time::Instant::now();
         match cancellable(cancel, attempt()).await {
             Ok(got) => return Ok((got, asked.elapsed())),
             // A server that stayed silent for the whole timeout, FIRST_SILENCES times: it fails
             // now, with why, rather than "Connecting..." for minutes (#2546, #2730).
             Err(e) if e.silent() && silences + 1 >= FIRST_SILENCES => return Err(e),
-            Err(e @ Error::Throttled(_, after)) => {
+            Err(e @ Error::Throttled(status, after)) => {
+                if status == StatusCode::TOO_MANY_REQUESTS {
+                    crate::hosts::rate_limited(server, after);
+                }
                 let Some(wait) = busy.next(opts, server, after) else {
                     return Err(e);
                 };
@@ -6888,6 +6998,20 @@ async fn worker(ctx: Arc<Ctx>, id: WorkerId, mut first: Option<Body>) -> Result<
         } else {
             ctx.target_for(id)
         };
+        if first.is_none() {
+            let server = crate::hosts::server_of(&target.url);
+            cancellable(&ctx.cancel, async {
+                crate::hosts::wait_rate_limit(&server).await;
+                Ok(())
+            })
+            .await?;
+            // Another worker may have finished the entire download while we waited.
+            if ctx.shared.with_planner(|p| p.is_complete()) {
+                ctx.shared.with_planner(|p| p.release(id));
+                ctx.shared.conn(id, ConnView::finish);
+                return Ok(());
+            }
+        }
         ctx.shared.conn(id, |c| {
             c.status = ConnStatus::Connecting;
             c.speed = 0;
@@ -6982,6 +7106,13 @@ async fn worker(ctx: Arc<Ctx>, id: WorkerId, mut first: Option<Body>) -> Result<
                     .with_planner(|p| (p.active_workers(), p.receiving_workers()));
                 let others = working > 0;
                 let server = crate::hosts::server_of(&target.url);
+                let rate_limited =
+                    if let Error::Throttled(StatusCode::TOO_MANY_REQUESTS, after) = &e {
+                        crate::hosts::rate_limited(&server, *after);
+                        true
+                    } else {
+                        false
+                    };
                 // An extra connection refused while others work: the host's connection limit.
                 // Once learned (twice seen), this connection retires instead of retrying — if the
                 // others fill the cap. Below it the server most likely still counts a connection
@@ -7007,6 +7138,21 @@ async fn worker(ctx: Arc<Ctx>, id: WorkerId, mut first: Option<Body>) -> Result<
                             .conn(id, |c| c.status = ConnStatus::Retired { host, cap });
                         return Ok(());
                     }
+                }
+                // On an explicit rate-limit response, let connections already delivering
+                // bytes take the released segment. Do not retry every refused extra connection.
+                if rate_limited && receiving > 0 {
+                    let host = target.url.host_str().unwrap_or("").to_owned();
+                    let cap = receiving as u32;
+                    ctx.shared.event(format!(
+                        "Connection {}: HTTP 429; continuing with {cap} receiving connection(s)",
+                        id + 1
+                    ));
+                    ctx.shared.conn(id, |c| {
+                        c.status = ConnStatus::Retired { host, cap };
+                        c.speed = 0;
+                    });
+                    return Ok(());
                 }
                 // A dead or forbidden link is not retried. While other connections work it
                 // means this extra one is refused (a per-client connection limit): retire it.

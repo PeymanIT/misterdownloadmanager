@@ -888,6 +888,9 @@ pub struct Item {
     /// (or its one file, once known).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<RemoteSpec>,
+    /// Destination chosen while a direct download is running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_when_done: Option<PathBuf>,
     /// Safe deferred main name chosen in the progress window: applied in place once the
     /// download reaches `Status::Complete`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1660,26 +1663,15 @@ fn waiting_to_retry(s: &mdm_engine::Snapshot) -> bool {
             .any(|c| matches!(c.status, ConnStatus::Receiving | ConnStatus::Connecting))
 }
 
-/// How long the speed shown takes to settle on a new pace (seconds): its average follows the
-/// bytes with this time constant (#1176), about two thirds of the way in 3 s.
-pub const SPEED_TAU: f64 = 3.0;
+/// Time constant of the displayed transfer-rate average, in seconds.
+pub const SPEED_TAU: f64 = 1.0;
 /// The same for the global limiter's split between files and torrents (app.rs).
 pub const SPLIT_TAU: f64 = 2.0;
-/// How often the speed shown changes (seconds), with its time left: every download's on the
-/// same clock, so the list's rows and the total beside them change together (#1176).
-pub const SHOWN_EVERY: f64 = 0.5;
-/// How often the downloaded bytes and % shown in the list change (seconds): every 250 ms,
-/// like the list's redraw, whatever the mouse does. A frame for every mouse movement would
-/// otherwise make them race at 15-60 updates a second, then fall back to 4 when the pointer
-/// stops, and that contrast makes the steady 4 a second look stuck (#1441). The speed stays
-/// on its twice-a-second clock ([`SHOWN_EVERY`]).
-pub const SHOWN_PROGRESS_EVERY: f64 = 0.25;
-/// How often the list redraws while downloads run when the windows are drawn on the processor
-/// (WARP, llvmpipe: no graphics card, `renderer::on_processor`): a frame of the main window
-/// costs a good part of a core there, and four a second kept two cores busy for a download
-/// (#2637, #476). Once a second, on a tick of both clocks above (a whole number of each), so
-/// every figure shown moves with it.
-pub const ON_PROCESSOR_EVERY: f64 = 1.0;
+/// Speed, remaining time and download progress update together every 100 ms.
+pub const SHOWN_EVERY: f64 = 0.1;
+pub const SHOWN_PROGRESS_EVERY: f64 = SHOWN_EVERY;
+/// Software rendering is slower; cap its periodic refresh to five frames per second.
+pub const ON_PROCESSOR_EVERY: f64 = 0.2;
 /// No byte for this long (seconds): the speed is 0, not what is left of the average.
 const STILL: f64 = 5.0;
 
@@ -1702,7 +1694,7 @@ fn shown_epoch() -> Instant {
 
 /// The tick of the shown speeds' clock that `now` is in.
 fn shown_tick(now: Instant) -> u64 {
-    (now.saturating_duration_since(shown_epoch()).as_secs_f64() / SHOWN_EVERY) as u64
+    (now.saturating_duration_since(shown_epoch()).as_millis() / 100) as u64
 }
 
 /// How long from `now` to the next change of the shown speeds, a few milliseconds past it so the
@@ -1715,7 +1707,7 @@ pub fn until_shown(now: Instant) -> std::time::Duration {
 
 /// The tick of the shown progress clock ([`SHOWN_PROGRESS_EVERY`]) that `now` is in.
 fn progress_tick(now: Instant) -> u64 {
-    (now.saturating_duration_since(shown_epoch()).as_secs_f64() / SHOWN_PROGRESS_EVERY) as u64
+    shown_tick(now)
 }
 
 /// How long from `now` to the next tick of the shown progress clock, a few milliseconds
@@ -2020,6 +2012,7 @@ impl Item {
             direct: false,
             remote: None,
             rename_on_complete: None,
+            move_when_done: None,
             preview_made: Vec::new(),
             preexisting_folder: false,
             moved_away: false,
@@ -4399,7 +4392,7 @@ mod speed_tests {
         }
     }
 
-    /// It settles on a new pace: about two thirds of the way in three seconds, all of it in 15.
+    /// It settles on a new pace: about two thirds of the way in one second.
     #[test]
     fn it_settles_on_a_new_pace() {
         let (s, seen) = run(&every(0.25, 20.0), step);
@@ -4408,8 +4401,8 @@ mod speed_tests {
             "{}",
             s.average()
         );
-        let after_3 = seen.iter().find(|(t, ..)| *t >= 8.0).unwrap().1 / MB;
-        assert!((2.1..2.5).contains(&after_3), "{after_3}");
+        let after_one = seen.iter().find(|(t, ..)| *t >= 6.0).unwrap().1 / MB;
+        assert!((2.1..2.5).contains(&after_one), "{after_one}");
     }
 
     /// From the first figure on, the average is the speed, not a climb from 0; the wait for the
@@ -4441,10 +4434,10 @@ mod speed_tests {
         }
     }
 
-    /// The figure shown changes on the clock's ticks, twice a second, however often it is read;
+    /// The figure shown changes on the clock's ticks, ten times a second, however often it is read;
     /// the average moves under it meanwhile.
     #[test]
-    fn the_figure_shown_changes_twice_a_second() {
+    fn the_figure_shown_changes_ten_times_a_second() {
         // A speed that wobbles about 1 MB/s.
         let wobble = |t: f64| ((t + 0.5 * (1.0 - t.cos())) * MB) as u64;
         let (_, seen) = run(&every(0.04, 5.0), wobble);
@@ -4458,43 +4451,43 @@ mod speed_tests {
         // Between ticks the figure stays as it is.
         let within: Vec<_> = seen
             .iter()
-            .filter(|(t, ..)| (2.1..2.45).contains(t))
+            .filter(|(t, ..)| (2.11..2.2).contains(t))
             .collect();
         assert!(within.iter().all(|x| x.2 == within[0].2));
         assert!(within.first().unwrap().1 != within.last().unwrap().1);
         // The next frame is asked for as the clock ticks.
-        let wait = until_shown(at(2.3)).as_secs_f64();
-        assert!((0.2..0.21).contains(&wait), "{wait}");
+        let wait = until_shown(at(2.31)).as_secs_f64();
+        assert!((0.09..0.10).contains(&wait), "{wait}");
         assert_eq!(
-            shown_tick(at(2.3) + until_shown(at(2.3))),
-            shown_tick(at(2.6))
+            shown_tick(at(2.31) + until_shown(at(2.31))),
+            shown_tick(at(2.41))
         );
     }
 
-    /// The list's progress clock ticks every 250 ms, four times a second, however often
+    /// The list's progress clock ticks every 100 ms, ten times a second, however often
     /// it is read (#1441).
     #[test]
-    fn the_list_progress_changes_four_times_a_second() {
-        assert_eq!(SHOWN_PROGRESS_EVERY, 0.25);
+    fn the_list_progress_changes_ten_times_a_second() {
+        assert_eq!(SHOWN_PROGRESS_EVERY, 0.1);
         // On the processor, a tick of both clocks: a whole number of each (#2637).
         for every in [SHOWN_EVERY, SHOWN_PROGRESS_EVERY] {
             let n = ON_PROCESSOR_EVERY / every;
             assert_eq!(n, n.round());
         }
-        assert_eq!(progress_tick(at(0.1)), progress_tick(at(0.2)));
-        assert_ne!(progress_tick(at(0.2)), progress_tick(at(0.3)));
-        assert_eq!(progress_tick(at(1.0)), 4);
+        assert_eq!(progress_tick(at(0.11)), progress_tick(at(0.19)));
+        assert_ne!(progress_tick(at(0.19)), progress_tick(at(0.21)));
+        assert_eq!(progress_tick(at(1.0)), 10);
     }
 
     /// The next frame is asked for as the progress clock ticks, so a figure read on one
     /// tick never waits a whole tick after the one it missed (#1441).
     #[test]
     fn the_next_frame_is_asked_for_as_the_progress_clock_ticks() {
-        let wait = until_progress_tick(at(2.3)).as_secs_f64();
-        assert!((0.2..0.21).contains(&wait), "{wait}");
+        let wait = until_progress_tick(at(2.31)).as_secs_f64();
+        assert!((0.09..0.10).contains(&wait), "{wait}");
         assert_eq!(
-            progress_tick(at(2.3) + until_progress_tick(at(2.3))),
-            progress_tick(at(2.5))
+            progress_tick(at(2.31) + until_progress_tick(at(2.31))),
+            progress_tick(at(2.41))
         );
     }
 
