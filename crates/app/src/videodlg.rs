@@ -15,12 +15,18 @@ use crate::dialogs::Outcome;
 use crate::model::Category;
 use crate::winui::{self, ButtonKind, r, text};
 
+enum PageLookup {
+    Standard(Looked, Option<Declared>),
+    Embedded(Vec<mdm_tools::playlist::Entry>),
+}
+
 type Slot<T> = Arc<Mutex<Option<Result<T, String>>>>;
 
 /// What Download Now or Later adds: a video, or a playlist's (#69). Both boxed: each is large,
 /// and they differ in size.
 pub enum VideoOut {
     One(Box<VideoAdd>),
+    Formats(Vec<VideoAdd>),
     Many(Box<crate::playlistdlg::PlaylistAdd>),
 }
 
@@ -123,6 +129,7 @@ pub struct VideoDialog {
     /// The browser's request context for `page` as it came (VideoAdd::context).
     context: mdm_ipc::Command,
     from_browser: String,
+    unchecked: std::collections::HashSet<String>,
     /// Save to.
     folder: String,
     /// The Video and Music categories' folders MDM puts in Save to (#611): Music's while a
@@ -133,7 +140,7 @@ pub struct VideoDialog {
     /// Save to was last set for a sound-only choice.
     sound: bool,
     name: String,
-    lookup: Option<Slot<(Looked, Option<Declared>)>>,
+    lookup: Option<Slot<PageLookup>>,
     /// A browser hover lookup reused when this dialog opens.
     shared: Option<crate::videolookup::Shared>,
     /// yt-dlp's answer to the last Look up, as it gave it, for the download chosen from it
@@ -397,6 +404,7 @@ impl VideoDialog {
             page: String::new(),
             context: Default::default(),
             from_browser: String::new(),
+            unchecked: Default::default(),
             video_dir: folder.clone(),
             music_dir: None,
             sound: false,
@@ -1135,11 +1143,11 @@ impl VideoDialog {
             self.declared = None;
             self.phone_ui.sign_in_error = matches!(&res, Err(e) if asks_sign_in(e));
             match res {
-                Ok((Looked::Video(v), declared)) => {
+                Ok(PageLookup::Standard(Looked::Video(v), declared)) => {
                     self.declared = declared;
                     self.set_video(v);
                 }
-                Ok((Looked::List(l), _)) => {
+                Ok(PageLookup::Standard(Looked::List(l), _)) => {
                     if let Some((exe, browser)) = self.looking.take() {
                         self.list = Some(
                             crate::playlistdlg::PlaylistView::start(
@@ -1147,6 +1155,22 @@ impl VideoDialog {
                                 &self.looked_up,
                                 browser,
                                 l,
+                            )
+                            .with_template(&self.playlist_template),
+                        );
+                        self.list_listed();
+                    }
+                }
+                Ok(PageLookup::Embedded(entries)) => {
+                    if let Some((exe, browser)) = self.looking.take() {
+                        self.list = Some(
+                            crate::playlistdlg::PlaylistView::embedded(
+                                &exe,
+                                &self.looked_up,
+                                browser,
+                                entries,
+                                rt,
+                                ctx,
                             )
                             .with_template(&self.playlist_template),
                         );
@@ -1199,6 +1223,7 @@ impl VideoDialog {
         }
         self.follow_thumbnail(ctx, rt);
         let height = 422.0
+            + self.format_buttons_height()
             + PART_ROWS
             + self.split_row()
             + self.lower_rows()
@@ -1277,12 +1302,48 @@ impl VideoDialog {
             add.remember = Some(chosen);
             return Some(VideoOut::Many(Box::new(add)));
         }
+        if self.browser_formats() {
+            let (_, choices) = self.video.as_ref()?;
+            let adds: Vec<_> = choices
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| !self.unchecked.contains(&c.selector))
+                .filter_map(|(i, _)| self.add_format(i))
+                .collect();
+            return (!adds.is_empty()).then_some(VideoOut::Formats(adds));
+        }
+        self.add_format(self.chosen)
+            .map(|add| VideoOut::One(Box::new(add)))
+    }
+
+    fn format_buttons_height(&self) -> f32 {
+        if self.browser_formats() && self.list.is_none() {
+            28.0
+        } else {
+            0.0
+        }
+    }
+
+    fn browser_formats(&self) -> bool {
+        !self.phone && self.context.video_page.is_some() && self.page.trim() == self.from_browser
+    }
+
+    fn add_format(&self, index: usize) -> Option<VideoAdd> {
+        let folder = self.save_folder();
+        let start_now = self.start_now.unwrap_or(true);
         let (Some((_, choices)), Ok(page)) = (&self.video, url::Url::parse(self.page.trim()))
         else {
             return None;
         };
-        let c = choices.get(self.chosen)?;
-        let name = mdm_engine::naming::sanitize(self.name.trim());
+        let c = choices.get(index)?;
+        let name = if index == self.chosen {
+            mdm_engine::naming::sanitize(self.name.trim())
+        } else {
+            let title = &self.video.as_ref()?.0.title;
+            let label = choice_label(&c.label);
+            let file = file_name_in(&format!("{title} ({label})"), c, self.container_of(c));
+            mdm_engine::naming::sanitize(&file)
+        };
         let part = self.part().ok()?;
         // Not the name the choice gave it (the page's title, with the part's words): the user's
         // (#1102).
@@ -1291,9 +1352,17 @@ impl VideoDialog {
             Some(p) => mdm_tools::part::named(&given, p),
             None => given,
         };
-        let named = name != mdm_engine::naming::sanitize(given.trim());
+        let named = index == self.chosen && name != mdm_engine::naming::sanitize(given.trim());
         let duration = self.video.as_ref().and_then(|v| v.0.duration);
-        let chosen = self.chosen_subs();
+        let mut chosen = self.chosen_subs();
+        if mdm_tools::resolve::subtitles_only(&c.selector) {
+            if chosen.langs.is_empty() {
+                chosen = subs_only_default(&self.video.as_ref()?.0, &chosen);
+            }
+            if chosen.langs.is_empty() {
+                return None;
+            }
+        }
         // The video the page declares (#1076): its address, the page as its Referer.
         let declared = self
             .declared
@@ -1304,11 +1373,15 @@ impl VideoDialog {
             Some((address, d)) => (address, declared_context(&self.context(), d)),
             None => (page, self.context()),
         };
-        Some(VideoOut::One(Box::new(VideoAdd {
+        Some(VideoAdd {
             page,
             selector: c.selector.clone(),
             dest: folder.join(name),
-            category: self.category(),
+            category: if self.music_dir.is_some() && mdm_tools::resolve::is_audio(c) {
+                Category::Music
+            } else {
+                Category::Video
+            },
             // A part's: its share of the whole (#1662).
             size: match &part {
                 Some(p) => p.estimate(c.size, duration),
@@ -1357,7 +1430,7 @@ impl VideoDialog {
             duration: whole_seconds(duration),
             part,
             container: self.container_of(c),
-        })))
+        })
     }
 
     /// The choice (or the playlist's quality) saves only the sound; None while there is none.
@@ -1642,7 +1715,7 @@ impl VideoDialog {
             // A phone: a site signed in to in MDM's browser lends its cookies (signin.rs).
             #[cfg(target_os = "android")]
             self.use_sign_in();
-            let slot: Slot<(Looked, Option<Declared>)> = Arc::new(Mutex::new(None));
+            let slot: Slot<PageLookup> = Arc::new(Mutex::new(None));
             let (out, exe, page, ctx, rt) = (
                 slot.clone(),
                 exe,
@@ -1655,7 +1728,7 @@ impl VideoDialog {
             let info = InfoSlot::new(std::time::Instant::now());
             self.info = Some(info.clone());
             std::thread::spawn(move || {
-                let res = look_up(&exe, &page, &browser, &rt, Some(&info));
+                let res = look_up_page(&exe, &page, &browser, &rt, &info);
                 *out.lock().unwrap() = Some(res);
                 ctx.request_repaint();
             });
@@ -1924,6 +1997,7 @@ impl VideoDialog {
             // Taller by what the user gave the window (#2848).
             let list = r(o, 11.0, 94.0, width(ui.ctx()) - 22.0, 150.0 + self.grown);
             let mut picked = None;
+            let browser_formats = self.browser_formats();
             let choices = self.video.as_ref().map_or(&[][..], |(_, c)| c.as_slice());
             self.rows.selected = Some(self.chosen).filter(|c| *c < choices.len());
             // i18n: what a screen reader calls the list of a video's formats (1080p, 720p, audio only…)
@@ -1940,17 +2014,30 @@ impl VideoDialog {
                     // The icon of the file this choice gives, then the format ("2160p MP4 ·
                     // VP9 · 60 fps · HDR", left to right); its size at the trailing edge: exactly
                     // that of the streams it downloads, or "~" before an estimate (#801).
+                    let mut icon_x = row.left() + 4.0;
+                    let label = choice_label(&c.label);
+                    if browser_formats {
+                        let mut on = !self.unchecked.contains(&c.selector);
+                        if winui::row_check(
+                            ui,
+                            clip,
+                            pos2(icon_x, row.top() + 2.0),
+                            &mut on,
+                            &label,
+                            ("browser-format", i),
+                        ) {
+                            if on {
+                                self.unchecked.remove(&c.selector);
+                            } else {
+                                self.unchecked.insert(c.selector.clone());
+                            }
+                        }
+                        icon_x += 18.0;
+                    }
                     let file = format!("video.{}", c.ext);
                     let kind = crate::fileicons::Kind::File(&file);
-                    crate::fileicons::paint_at(
-                        ui,
-                        clip,
-                        kind,
-                        pos2(row.left() + 4.0, row.top()),
-                        16.0,
-                    );
-                    let label = choice_label(&c.label);
-                    let x = row.left() + 4.0 + crate::fileicons::INDENT;
+                    crate::fileicons::paint_at(ui, clip, kind, pos2(icon_x, row.top()), 16.0);
+                    let x = icon_x + crate::fileicons::INDENT;
                     text(clip, x, row.top() + 12.0, &label, look.ink);
                     let (size, said) = choice_size(c);
                     // Read as the format and its size (#95: the choices were blank to a screen reader
@@ -1968,6 +2055,36 @@ impl VideoDialog {
             }
             if let Some(i) = ev.picked {
                 picked = Some(i);
+            }
+            if browser_formats && !choices.is_empty() {
+                let buttons = winui::buttons_from_left(
+                    &p,
+                    11.0,
+                    8.0,
+                    &[("Select all", 90.0), ("Deselect all", 90.0)],
+                    240.0,
+                );
+                for ((x, w), (label, select)) in buttons
+                    .into_iter()
+                    .zip([("Select all", true), ("Deselect all", false)])
+                {
+                    if winui::button(
+                        ui,
+                        r(o, x, 249.0 + self.grown, w, 21.0),
+                        label,
+                        ButtonKind::Normal,
+                        false,
+                        None,
+                    )
+                    .clicked()
+                    {
+                        self.unchecked.clear();
+                        if !select {
+                            self.unchecked
+                                .extend(choices.iter().map(|choice| choice.selector.clone()));
+                        }
+                    }
+                }
             }
             if let Some(i) = picked {
                 self.chosen = i;
@@ -1996,7 +2113,7 @@ impl VideoDialog {
             }
         }
         // The rows under the list, lower by what it grew (#2848).
-        let o = pos2(o.x, o.y + self.grown);
+        let o = pos2(o.x, o.y + self.grown + self.format_buttons_height());
 
         // The labels before the boxes: a column as wide as the longest of them in this
         // language (German's "Speichern unter" is past the English 59 px), up to 150 px, the
@@ -2163,10 +2280,13 @@ impl VideoDialog {
         let chosen = match &self.list {
             Some(l) => l.chosen() > 0 && !listing,
             None => {
-                self.video
-                    .as_ref()
-                    .is_some_and(|(_, choices)| choices.get(self.chosen).is_some())
-                    && !self.name.trim().is_empty()
+                self.video.as_ref().is_some_and(|(_, choices)| {
+                    choices.get(self.chosen).is_some()
+                        && (!self.browser_formats()
+                            || choices
+                                .iter()
+                                .any(|c| !self.unchecked.contains(&c.selector)))
+                }) && !self.name.trim().is_empty()
             }
         };
         let buttons_y = self.buttons_y();
@@ -3937,6 +4057,7 @@ pub(crate) fn look_up(
     }
     if let Looked::Video(v) = &mut looked {
         server_sizes(rt, v);
+        aparat_stream_size(rt, page, browser, v);
     }
     Ok((looked, declared))
 }
@@ -3975,6 +4096,7 @@ pub(crate) fn look_up_kept(
     }
     if let Ok(Looked::Video(v)) = &mut res {
         server_sizes(rt, v);
+        aparat_stream_size(rt, page, browser, v);
     }
     (res, kept)
 }
@@ -4061,9 +4183,116 @@ fn direct_size(
     if let Some(agent) = &browser.user_agent {
         opts.speak_as(agent.clone());
     }
-    rt.block_on(mdm_engine::probe(url, headers, &opts))
-        .ok()?
-        .size
+    rt.block_on(mdm_engine::probe_size(url, headers, &opts))
+}
+
+/// A media playlist may omit its bitrate. Estimate its transfer size from a bounded
+/// sample of segments, keeping the result marked approximate in the quality list.
+fn aparat_stream_size(
+    rt: &tokio::runtime::Handle,
+    page: &str,
+    browser: &mdm_tools::proc::FromBrowser,
+    video: &mut Video,
+) {
+    let Ok(url) = url::Url::parse(page) else {
+        return;
+    };
+    if url.scheme() != "https"
+        || !url
+            .host_str()
+            .is_some_and(|host| host.ends_with(".asset.aparat.com"))
+        || !url.path().ends_with(".m3u8")
+        || !video.formats.iter().any(|f| f.video && f.size.is_none())
+    {
+        return;
+    }
+    let mut opts = crate::settings::own_net();
+    if let Some(agent) = &browser.user_agent {
+        opts.speak_as(agent.clone());
+    }
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Some(referer) = browser
+        .referer
+        .as_deref()
+        .and_then(|value| reqwest::header::HeaderValue::from_str(value).ok())
+    {
+        headers.insert(reqwest::header::REFERER, referer);
+    }
+    let estimate = rt.block_on(async {
+        tokio::time::timeout(SIZES_WAIT, async {
+            let client = mdm_engine::http_client(&opts, &url).ok()?;
+            let mut response = client
+                .get(url.clone())
+                .headers(headers.clone())
+                .send()
+                .await
+                .ok()?
+                .error_for_status()
+                .ok()?;
+            let base = response.url().clone();
+            if base.origin() != url.origin() {
+                return None;
+            }
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await.ok()? {
+                if body.len() + chunk.len() > 1024 * 1024 {
+                    return None;
+                }
+                body.extend_from_slice(&chunk);
+            }
+            let playlist = std::str::from_utf8(&body).ok()?;
+            let pieces = mdm_tools::pieces::hls(playlist, &base, base.query(), None).ok()?;
+            let count = pieces.len();
+            if count == 0 {
+                return None;
+            }
+            let indexes: std::collections::BTreeSet<_> = [0, count / 2, count - 1].into();
+            let mut probes = tokio::task::JoinSet::new();
+            for i in indexes {
+                let piece = &pieces[i];
+                if piece.url.origin() != base.origin() {
+                    continue;
+                }
+                let (address, range, headers, opts) = (
+                    piece.url.clone(),
+                    piece.range,
+                    headers.clone(),
+                    opts.clone(),
+                );
+                probes.spawn(async move {
+                    if let Some((_, bytes)) = range {
+                        Some(bytes)
+                    } else {
+                        mdm_engine::probe_size(address, headers, &opts).await
+                    }
+                });
+            }
+            let mut total = 0u128;
+            let mut samples = 0u128;
+            while let Some(result) = probes.join_next().await {
+                if let Ok(Some(bytes)) = result
+                    && bytes > 0
+                {
+                    total += u128::from(bytes);
+                    samples += 1;
+                }
+            }
+            u64::try_from(total.checked_mul(count as u128)?.checked_div(samples)?).ok()
+        })
+        .await
+        .ok()
+        .flatten()
+    });
+    if let Some(size) = estimate {
+        for format in video
+            .formats
+            .iter_mut()
+            .filter(|f| f.video && f.size.is_none())
+        {
+            format.size = Some(size);
+            format.approx = true;
+        }
+    }
 }
 
 /// How long the servers of a page's unsized formats are waited for, all together (#2199).
@@ -4141,6 +4370,109 @@ pub fn browser_label(name: &str) -> &'static str {
 /// yt-dlp's reason in plain words where it is one users meet often; otherwise its own text.
 /// `sent`: the browser's extension passed the page's cookies; `store`: else, the browser whose
 /// cookies yt-dlp read (Options → Sites Logins → Cookies for video sites, #229).
+fn look_up_page(
+    exe: &std::path::Path,
+    page: &str,
+    browser: &mdm_tools::proc::FromBrowser,
+    rt: &tokio::runtime::Handle,
+    info: &InfoSlot,
+) -> Result<PageLookup, String> {
+    if let Some(why) = crate::edition::refused(page) {
+        return Err(why);
+    }
+    let course = url::Url::parse(page).ok().is_some_and(|url| {
+        matches!(
+            url.host_str(),
+            Some("cafeamuzesh.com" | "www.cafeamuzesh.com")
+        ) && url.path().starts_with("/course/")
+    });
+    if course && let Some(entries) = rt.block_on(embedded_aparat(page)) {
+        return Ok(PageLookup::Embedded(entries));
+    }
+    look_up(exe, page, browser, rt, Some(info))
+        .map(|(looked, declared)| PageLookup::Standard(looked, declared))
+        .or_else(|error| {
+            if course {
+                return Err(error);
+            }
+            rt.block_on(embedded_aparat(page))
+                .map(PageLookup::Embedded)
+                .ok_or(error)
+        })
+}
+
+async fn embedded_aparat(page: &str) -> Option<Vec<mdm_tools::playlist::Entry>> {
+    let url = url::Url::parse(page).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let client = mdm_engine::http_client(&crate::settings::own_net(), &url).ok()?;
+    let mut response = client
+        .get(url)
+        .timeout(std::time::Duration::from_secs(20))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    let base = response.url().clone();
+    let mut html = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if html.len() + chunk.len() > 4 * 1024 * 1024 {
+            return None;
+        }
+        html.extend_from_slice(&chunk);
+    }
+    let entries = aparat_entries(&base, &String::from_utf8_lossy(&html));
+    (!entries.is_empty()).then_some(entries)
+}
+
+fn aparat_entries(base: &url::Url, html: &str) -> Vec<mdm_tools::playlist::Entry> {
+    let frames =
+        regex::Regex::new(r#"(?i)<iframe\b[^>]*\s(?:src|data-src)\s*=\s*(?:"([^"]+)"|'([^']+)')"#)
+            .expect("iframe source pattern");
+    let mut seen = std::collections::HashSet::new();
+    let mut entries = Vec::new();
+    for frame in frames.captures_iter(html) {
+        let Some(src) = frame.get(1).or_else(|| frame.get(2)) else {
+            continue;
+        };
+        let Ok(url) = base.join(src.as_str().trim()) else {
+            continue;
+        };
+        if !matches!(url.scheme(), "http" | "https")
+            || !matches!(url.host_str(), Some("aparat.com" | "www.aparat.com"))
+        {
+            continue;
+        }
+        let Some((id, _)) = url
+            .path()
+            .strip_prefix("/video/video/embed/videohash/")
+            .map(|path| path.split_once('/').unwrap_or((path, "")))
+        else {
+            continue;
+        };
+        if id.is_empty()
+            || !id.bytes().all(|c| c.is_ascii_alphanumeric())
+            || !seen.insert(id.to_owned())
+        {
+            continue;
+        }
+        let index = entries.len() as u64 + 1;
+        entries.push(mdm_tools::playlist::Entry {
+            index,
+            url: format!("https://www.aparat.com/v/{id}"),
+            title: format!("Aparat {id}"),
+            duration: None,
+            unavailable: false,
+            id: Some(id.to_owned()),
+            channel: None,
+            date: None,
+        });
+    }
+    entries
+}
+
 pub(crate) fn lookup_error(
     e: &str,
     sent: bool,

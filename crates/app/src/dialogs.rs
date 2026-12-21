@@ -3107,9 +3107,8 @@ impl FileInfo {
         let mut place = SaveAsPlace::new(Some(ctx));
         let save_as = place.name_in(&folder, &name);
         let (probe, info) = match from_browser {
-            Some(file_name) => (
-                Probe::default(),
-                Some(Ok(ProbeInfo {
+            Some(file_name) => {
+                let info = ProbeInfo {
                     final_url: context
                         .final_url
                         .as_deref()
@@ -3120,8 +3119,41 @@ impl FileInfo {
                     // The browser had the answer: nothing was asked of the server here.
                     server: None,
                     web_page: false,
-                })),
-            ),
+                };
+                let aparat = context.video_page.is_some()
+                    && new.url.host_str() == Some("www.aparat.com")
+                    && new.url.path().starts_with("/v/");
+                if info.size.is_none()
+                    && request.opts.post.is_none()
+                    && (context.video_page.is_none() || aparat)
+                {
+                    let probe = Arc::new(Mutex::new(None));
+                    let (slot, url, ctx) = (probe.clone(), new.url.clone(), ctx.clone());
+                    let (headers, opts) = (request.headers.clone(), request.opts.clone());
+                    let task = rt.spawn(async move {
+                        let mut info = info;
+                        info.size = if aparat {
+                            crate::playlistdlg::aparat_sizes(url.as_str(), &opts)
+                                .await
+                                .and_then(|variants| variants.into_iter().max())
+                                .map(|(_, size)| size)
+                        } else {
+                            mdm_engine::probe_size(url, headers, &opts).await
+                        };
+                        *slot.lock().unwrap() = Some(Ok((info, None)));
+                        ctx.request_repaint();
+                    });
+                    (
+                        Probe {
+                            slot: probe,
+                            task: Some(task),
+                        },
+                        None,
+                    )
+                } else {
+                    (Probe::default(), Some(Ok(info)))
+                }
+            }
             None => (start_probe(rt, ctx, &new.url, &request), None),
         };
         FileInfo {
@@ -3507,6 +3539,15 @@ impl FileInfo {
         };
         dest.parent()
             .map_or_else(|| PathBuf::from(&name), |d| d.join(&name))
+    }
+
+    fn shown_size(&self, bytes: u64) -> String {
+        let size = dialog_size(bytes);
+        if self.context.video_page.is_some() && self.url.host_str() == Some("www.aparat.com") {
+            format!("~{size}")
+        } else {
+            size
+        }
     }
 
     pub fn size(&self) -> Option<u64> {
@@ -4111,8 +4152,10 @@ impl FileInfo {
                         None => ("...".to_owned(), None),
                         Some(Ok(pi)) => (
                             // i18n: a download's size is not known (the server didn't say)
-                            pi.size
-                                .map_or(crate::i18n::t("unknown").to_owned(), dialog_size),
+                            pi.size.map_or_else(
+                                || crate::i18n::t("unknown").to_owned(),
+                                |bytes| self.shown_size(bytes),
+                            ),
                             None,
                         ),
                         // i18n: in Download File Info, where the size goes: the address didn't answer
@@ -4467,8 +4510,10 @@ impl FileInfo {
                     None => (String::new(), None),
                     Some(Ok(pi)) => (
                         // i18n: a download's size is not known (the server didn't say)
-                        pi.size
-                            .map_or(crate::i18n::t("unknown").to_owned(), dialog_size),
+                        pi.size.map_or_else(
+                            || crate::i18n::t("unknown").to_owned(),
+                            |bytes| self.shown_size(bytes),
+                        ),
                         None,
                     ),
                     Some(Err(e)) => (
@@ -6894,6 +6939,7 @@ pub fn turn_off(mode: crate::queue::TurnOff, force: bool) {
 /// finished downloads starts unticked unless opened with Shift+Delete (#1563).
 pub struct ConfirmDelete {
     pub ids: Vec<u64>,
+    pub completed_only: bool,
     /// The file name when there is one download.
     name: String,
     /// All selected downloads were unfinished when the question opened.
@@ -6927,6 +6973,7 @@ impl ConfirmDelete {
     ) -> Self {
         ConfirmDelete {
             ids,
+            completed_only: false,
             name,
             unfinished: unfinished_choice.is_some(),
             remember_unfinished: unfinished_choice.is_some() && !with_files,
@@ -6960,7 +7007,11 @@ impl ConfirmDelete {
         question(
             ctx,
             "confirm-delete",
-            "Confirm deletion of downloads",
+            if self.completed_only {
+                "Confirm deletion of completed downloads"
+            } else {
+                "Confirm deletion of downloads"
+            },
             [wide, tall + extra + warned],
             false,
             winui::LIGHT_BG(),
@@ -8445,6 +8496,7 @@ pub struct QueuePick {
     queues: QueueChoices,
     chosen: usize,
     start: bool,
+    pub dont_show: bool,
 }
 
 /// The queues a download can go to, as every queue picker lists them (#2678: the queue
@@ -8499,6 +8551,7 @@ impl QueuePick {
             queues: QueueChoices::new(queues),
             chosen: 0,
             start: false,
+            dont_show: false,
         }
     }
 
@@ -8513,7 +8566,7 @@ impl QueuePick {
             "Download later",
             [
                 340.0,
-                110.0 + crate::app::phone::phone_buttons_extra(ctx, 1),
+                134.0 + crate::app::phone::phone_buttons_extra(ctx, 1),
             ],
             false,
             winui::LIGHT_BG(),
@@ -8541,14 +8594,21 @@ impl QueuePick {
                     "Start the queue now",
                     true,
                 );
+                winui::checkbox_light(
+                    ui,
+                    o + vec2(100.0, 68.0),
+                    &mut self.dont_show,
+                    "Don't show this dialog again",
+                    true,
+                );
                 // A phone: the two big across the page.
                 let (ok_at, cancel_at) = crate::app::phone::pair_or(
                     ui.ctx(),
                     o,
-                    78.0,
+                    102.0,
                     340.0,
-                    r(o, 174.0, 78.0, 73.0, 21.0),
-                    r(o, 255.0, 78.0, 73.0, 21.0),
+                    r(o, 174.0, 102.0, 73.0, 21.0),
+                    r(o, 255.0, 102.0, 73.0, 21.0),
                 );
                 let ok = winui::button_light(ui, ok_at, "OK", ButtonKind::Default, false).clicked();
                 let cancel =

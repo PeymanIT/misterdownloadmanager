@@ -245,8 +245,7 @@ fn category_of(magnet: bool, name: &str, url: &Url, referer: Option<&str>) -> Ca
     if magnet {
         Category::Torrents
     } else {
-        let host = crate::model::site_host(None, referer, url.as_str());
-        Category::of_site(name, host.as_deref())
+        Category::of_source(name, url.as_str(), None, referer)
     }
 }
 
@@ -299,6 +298,7 @@ pub struct Grabbed {
 
 /// A package's ticked links, as the window hands them over.
 pub struct Picked {
+    pub category: Option<Category>,
     pub name: String,
     pub folder: PathBuf,
     pub password: Option<String>,
@@ -334,6 +334,7 @@ pub struct Grabber {
     pub packages: Vec<Package>,
     pub links: Vec<Link>,
     source: String,
+    category: Option<Category>,
     rows: winui::RowList,
     pub hide_pages: bool,
     /// "Hide images located on this web page" (#1781): ticked again by each list that brings
@@ -405,6 +406,7 @@ impl Grabber {
             packages: Vec::new(),
             links: Vec::new(),
             source: String::new(),
+            category: None,
             rows: Default::default(),
             hide_pages,
             hide_images: true,
@@ -718,9 +720,9 @@ impl Grabber {
         }
         for (k, s) in seen.into_iter().enumerate() {
             let Some(s) = s else { continue };
-            let first = s.first.unwrap_or(Category::General);
+            let first = self.category.or(s.first).unwrap_or(Category::General);
             // With one folder for every download, every package's is General's (#1973).
-            let folder = if s.one || self.one_folder {
+            let folder = if s.one || self.one_folder || self.category.is_some() {
                 crate::model::save_folder(first, self.one_folder, &self.downloads, &self.dirs)
                     .display()
                     .to_string()
@@ -973,6 +975,7 @@ impl Grabber {
             .zip(by_package)
             .filter_map(|(p, links)| {
                 (!links.is_empty()).then(|| Picked {
+                    category: self.category,
                     name: p.name.clone(),
                     folder: PathBuf::from(p.folder.trim()),
                     password: Some(p.password.clone()).filter(|s| !s.is_empty()),
@@ -1260,6 +1263,28 @@ impl Grabber {
     /// The packages and their links, as a tree: a package's box ticks all its links (mixed
     /// when only some are), its arrow, a double-click, Right / Left open and close it; a link's
     /// name, size and what looking it up found.
+    fn link_destination(&self, link: &Link) -> String {
+        let category = self.category.unwrap_or_else(|| link.category());
+        let folder = self
+            .packages
+            .get(link.pkg)
+            .map(|package| package.folder.trim())
+            .filter(|folder| !folder.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                crate::model::save_folder(category, self.one_folder, &self.downloads, &self.dirs)
+            });
+        link.found
+            .within
+            .iter()
+            .fold(folder, |folder, part| {
+                folder.join(mdm_engine::naming::sanitize(part))
+            })
+            .join(&link.name)
+            .display()
+            .to_string()
+    }
+
     fn list(&mut self, ui: &mut Ui, list: Rect) {
         let p = ui.painter().clone();
         winui::solid(&p, winui::rect(list), winui::FIELD_EDGE());
@@ -1288,19 +1313,39 @@ impl Grabber {
             .max(70.0)
             .ceil();
         let name_w = size_border - size_w - head.left() + 1.0;
-        let titles = [
-            // Column title: file name.
+        let clipboard = self.source == crate::i18n::t("Clipboard");
+        let mut titles = vec![
             crate::i18n::t("Name"),
-            // i18n: column title: file size
             crate::i18n::t("Size"),
-            // Column title: what looking the link up found (Online, Offline…).
             crate::i18n::t("Status"),
         ];
+        let mut defaults = vec![name_w, size_w, head.right() - size_border - 1.0];
+        if clipboard {
+            titles.extend([
+                crate::i18n::t("File type"),
+                crate::i18n::t("Download from"),
+                crate::i18n::t("Save to"),
+            ]);
+            let available = (head.width() - 12.0).max(400.0);
+            let extra = (available - size_w).max(325.0);
+            defaults = vec![
+                extra * 0.32,
+                size_w,
+                extra * 0.18,
+                extra * 0.11,
+                extra * 0.18,
+                extra * 0.21,
+            ];
+        }
         let cols = crate::columns::Table {
-            key: "grabber",
+            key: if clipboard {
+                "clipboard-grabber"
+            } else {
+                "grabber"
+            },
             head,
             titles: &titles,
-            defaults: &[name_w, size_w, head.right() - size_border - 1.0],
+            defaults: &defaults,
         }
         .show(ui, |c| {
             let cells: Vec<String> = self
@@ -1309,7 +1354,14 @@ impl Grabber {
                 .map(|l| match c {
                     0 => crate::i18n::isolate(&l.shown_name()),
                     1 => l.size.map(crate::dialogs::dialog_size).unwrap_or_default(),
-                    _ => state_text(&l.state),
+                    2 => state_text(&l.state),
+                    3 => l
+                        .name
+                        .rsplit_once('.')
+                        .map_or(String::new(), |(_, ext)| ext.to_ascii_uppercase()),
+                    4 => l.url.to_string(),
+                    5 => self.link_destination(l),
+                    _ => String::new(),
                 })
                 .collect();
             // A link's name after its box and icon, two levels in.
@@ -1468,6 +1520,13 @@ impl Grabber {
                         }
                         Row::Link(i) => {
                             let l = &links[i];
+                            winui::text_right(
+                                clip,
+                                row.left() + 35.0,
+                                top + 13.0,
+                                &crate::i18n::integer((i + 1) as u64),
+                                look.ink,
+                            );
                             let glyph = pos2(row.left() + 40.0, top + 2.0);
                             let mut on = l.on;
                             let size = l.size.map(crate::dialogs::dialog_size).unwrap_or_default();
@@ -1551,6 +1610,32 @@ impl Grabber {
                                 row_end(row) - 6.0,
                                 ("grabber-state", i),
                             );
+                            if clipboard {
+                                let kind = l
+                                    .name
+                                    .rsplit_once('.')
+                                    .map_or(String::new(), |(_, ext)| ext.to_ascii_uppercase());
+                                let url = l.url.as_str();
+                                let destination = this.link_destination(l);
+                                for (column, value) in
+                                    [(3, kind.as_str()), (4, url), (5, destination.as_str())]
+                                {
+                                    let (left, right) = cols[column];
+                                    let right = right.min(row.right());
+                                    if right > left + 6.0 {
+                                        winui::fit(
+                                            ui,
+                                            clip,
+                                            left + 3.0,
+                                            top + 13.0,
+                                            value,
+                                            look.ink,
+                                            right - 3.0,
+                                            ("grabber-extra", i, column),
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                 },
@@ -1824,16 +1909,35 @@ impl Grabber {
         };
         let name_w = if phone { right - bx } else { pw_x - 12.0 - bx };
         let named = winui::edit_light(ui, r(o, bx, 345.0, name_w, 23.0), name, enabled, false);
-        label(ui, pw_x, pw_y + 15.0, pw_label, pbx - 4.0);
-        let pw = winui::password_light(ui, r(o, pbx, pw_y, right - pbx, 23.0), password, enabled);
-        // i18n: what a screen reader calls Link grabber's password box
-        let pw_name = crate::i18n::t("Archive password");
-        ui.ctx().accesskit_node_builder(pw.id, |n| {
-            n.set_label(pw_name);
-            // UI Automation's id: tools tell the one password box apart by it (its name is
-            // not read out to them).
-            n.set_author_id("grabber-password");
-        });
+        let previous_category = self.category;
+        let editing_password = if !phone && self.source == crate::i18n::t("Clipboard") {
+            let categories = Category::all();
+            let labels: Vec<_> = categories.iter().map(|cat| cat.label()).collect();
+            let mut choices = vec![crate::i18n::t("Automatic category")];
+            choices.extend(labels.iter().map(|label| crate::i18n::t(label)));
+            let selected = categories
+                .iter()
+                .position(|cat| Some(*cat) == self.category)
+                .map_or(0, |index| index + 1);
+            let field = r(o, pw_x, pw_y, right - pw_x, 23.0);
+            if let Some(index) =
+                winui::combo_light(ui, field, &choices, selected, enabled, "clipboard-category")
+            {
+                self.category = index
+                    .checked_sub(1)
+                    .and_then(|index| categories.get(index).copied());
+            }
+            false
+        } else {
+            label(ui, pw_x, pw_y + 15.0, pw_label, pbx - 4.0);
+            let pw =
+                winui::password_light(ui, r(o, pbx, pw_y, right - pbx, 23.0), password, enabled);
+            ui.ctx().accesskit_node_builder(pw.id, |node| {
+                node.set_label(crate::i18n::t("Archive password"));
+                node.set_author_id("grabber-password");
+            });
+            pw.has_focus()
+        };
         // Row 2: the folder, and Browse.
         label(ui, 21.0, 391.0 + s, folder_label, bx - 4.0);
         // i18n: verb: choose a folder
@@ -1885,7 +1989,7 @@ impl Grabber {
             *folder = dir.display().to_string();
             chose = true;
         }
-        self.editing = named.has_focus() || typed.has_focus() || pw.has_focus();
+        self.editing = named.has_focus() || typed.has_focus() || editing_password;
         // Row 3: what becomes of its archives.
         let was = *extract;
         // i18n: Link grabber check box: extract the package's archives once they are downloaded
@@ -1917,8 +2021,20 @@ impl Grabber {
         );
         if enabled {
             let pk = &mut self.packages[self.current];
-            pk.folder_set |= typed.changed() || chose;
+            let folder_changed = typed.changed() || chose;
+            pk.folder_set |= folder_changed;
             pk.extract_set |= was != extract_now;
+            if folder_changed && self.source == crate::i18n::t("Clipboard") {
+                let folder = pk.folder.clone();
+                for package in &mut self.packages {
+                    package.folder = folder.clone();
+                    package.folder_set = !folder.trim().is_empty();
+                }
+                self.settle(&(0..self.packages.len()).collect::<Vec<_>>());
+            }
+        }
+        if self.category != previous_category {
+            self.settle(&(0..self.packages.len()).collect::<Vec<_>>());
         }
     }
 }

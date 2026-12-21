@@ -512,6 +512,10 @@ pub(crate) fn proxy() -> mdm_engine::Proxy {
 }
 
 /// The proxy every helper run goes through (the app's setting).
+pub(crate) fn helper_proxy() -> mdm_engine::Proxy {
+    PROXY.read().unwrap().clone()
+}
+
 pub fn set_proxy(proxy: mdm_engine::Proxy) {
     if *PROXY.read().unwrap() != proxy {
         *PROXY.write().unwrap() = proxy;

@@ -14,7 +14,7 @@ use std::fmt;
 pub mod winres;
 
 /// The running version, as Cargo.toml has it (`0.6.0-pre.1`, `0.6.0`).
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const VERSION: &str = env!("MDM_DISPLAY_VERSION");
 
 /// The largest number a part of a Windows version or a Chrome add-on version takes.
 const TOP: u16 = 65535;
@@ -27,6 +27,7 @@ pub struct Version {
     pub patch: u16,
     /// `N` of `-pre.N`; none for a release.
     pub pre: Option<u16>,
+    pub revision: Option<u16>,
 }
 
 /// Why a text isn't a version in MDM's format.
@@ -59,6 +60,10 @@ impl Version {
     /// `X.Y.Z` or `X.Y.Z-pre.N`, nothing else.
     pub fn parse(s: &str) -> Result<Version, Invalid> {
         let bad = || Invalid(s.to_owned());
+        let (s, revision) = match s.split_once("+fork.") {
+            Some((base, n)) => (base, Some(number(n).filter(|n| *n > 0).ok_or_else(bad)?)),
+            None => (s, None),
+        };
         let (main, pre) = match s.split_once('-') {
             Some((main, rest)) => {
                 let n = rest.strip_prefix("pre.").ok_or_else(bad)?;
@@ -68,16 +73,25 @@ impl Version {
             None => (s, None),
         };
         let mut parts = main.split('.');
-        let (Some(a), Some(b), Some(c), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
+        let (Some(a), Some(b), Some(c)) = (parts.next(), parts.next(), parts.next()) else {
             return Err(bad());
         };
+        let revision = match parts.next() {
+            None => revision,
+            Some(n) if revision.is_none() && pre.is_none() => {
+                Some(number(n).filter(|n| *n > 0).ok_or_else(bad)?)
+            }
+            _ => return Err(bad()),
+        };
+        if parts.next().is_some() || (pre.is_some() && revision.is_some()) {
+            return Err(bad());
+        }
         let v = Version {
             major: number(a).ok_or_else(bad)?,
             minor: number(b).ok_or_else(bad)?,
             patch: number(c).ok_or_else(bad)?,
             pre,
+            revision,
         };
         // 0.0.0 has nothing before it, so no pre-release (its add-on number would be negative).
         if v.pre.is_some() && (v.major, v.minor, v.patch) == (0, 0, 0) {
@@ -93,6 +107,7 @@ impl Version {
             minor: 0,
             patch: 0,
             pre: None,
+            revision: None,
         })
     }
 
@@ -119,6 +134,9 @@ impl Version {
     /// numbers below it no release uses) with `N` as a fourth part: above every earlier release,
     /// below its own.
     fn numbers(&self) -> Vec<u16> {
+        if let Some(revision) = self.revision {
+            return vec![self.major, self.minor, self.patch, revision];
+        }
         let Some(n) = self.pre else {
             return vec![self.major, self.minor, self.patch];
         };
@@ -154,7 +172,7 @@ impl Version {
     pub fn deb(&self) -> String {
         match self.pre {
             Some(n) => format!("{}~pre.{n}", self.base()),
-            None => self.base(),
+            None => self.display(),
         }
     }
 
@@ -171,7 +189,7 @@ impl Version {
 
     /// The add-on's `version_name` (Chromium and Safari show it): a pre-release's display.
     pub fn addon_name(&self) -> Option<String> {
-        self.pre.map(|_| self.display())
+        self.pre.or(self.revision).map(|_| self.display())
     }
 
     /// The version an add-on number was packed from ([`Version::addon`] backwards).
@@ -196,6 +214,8 @@ impl fmt::Display for Version {
         write!(f, "{}.{}.{}", self.major, self.minor, self.patch)?;
         if let Some(n) = self.pre {
             write!(f, "-pre.{n}")?;
+        } else if let Some(n) = self.revision {
+            write!(f, ".{n}")?;
         }
         Ok(())
     }

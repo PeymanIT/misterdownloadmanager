@@ -303,17 +303,37 @@ fn site_pattern(site: &str) -> String {
     }
 }
 
-/// Whether `host` is one of the sites a category names: an exact host (`a.com`) or, with a
-/// leading `*`, that host and everything under it (`*.a.com` takes `a.com` and `x.a.com`).
+/// A site rule matches a hostname, with '*' matching any number of characters.
 fn site_matches(pattern: &str, host: &str) -> bool {
     let p = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
     let p = p.strip_prefix("www.").unwrap_or(&p);
     let h = host.trim_end_matches('.').to_ascii_lowercase();
     let h = h.strip_prefix("www.").unwrap_or(&h);
-    match p.strip_prefix("*.") {
-        Some(base) => !base.is_empty() && (h == base || h.ends_with(&format!(".{base}"))),
-        None => !p.is_empty() && h == p,
+    if p.is_empty() || h.is_empty() {
+        return false;
     }
+    if let Some(base) = p.strip_prefix("*.")
+        && !base.contains('*')
+    {
+        return !base.is_empty() && (h == base || h.ends_with(&format!(".{base}")));
+    }
+    if !p.contains('*') {
+        return h == p;
+    }
+    let parts: Vec<_> = p.split('*').collect();
+    let Some(rest) = h.strip_prefix(parts[0]) else {
+        return false;
+    };
+    let Some(mut middle) = rest.strip_suffix(parts[parts.len() - 1]) else {
+        return false;
+    };
+    for part in &parts[1..parts.len() - 1] {
+        let Some(at) = middle.find(part) else {
+            return false;
+        };
+        middle = &middle[at + part.len()..];
+    }
+    true
 }
 
 impl Category {
@@ -533,33 +553,56 @@ impl Category {
         Self::of_site(file_name, None)
     }
 
-    /// The category a download falls into, by its file name and its site's host
-    /// ([`site_host`]: the page it came from, else the file's own address): the user's
-    /// categories first, then IDM's. A category that names sites (Options → Save to → Sites,
-    /// #385) takes a file only from those, so a category made for one site leaves the same file
-    /// type from another to the category it would have gone to anyway; with no host (a magnet
-    /// link) it takes nothing.
+    /// Match the file type and a known site. A site-only category accepts every file type.
     pub fn of_site(file_name: &str, host: Option<&str>) -> Category {
-        let Some((_, ext)) = file_name.rsplit_once('.') else {
-            return Category::General;
-        };
+        Self::of_hosts(file_name, &[host])
+    }
+
+    fn of_hosts(file_name: &str, hosts: &[Option<&str>]) -> Category {
+        let ext = file_name.rsplit_once('.').map(|(_, ext)| ext);
         rules(|rules| {
+            let accepts_type = |types: &[String], sites: &[String]| {
+                (types.is_empty() && !sites.is_empty())
+                    || ext.is_some_and(|ext| types.iter().any(|p| type_matches(p, ext)))
+            };
+            // Explicit site rules take precedence over general file-type categories.
+            for host in hosts.iter().flatten() {
+                if let Some((category, _, _)) = rules.iter().find(|(_, types, sites)| {
+                    accepts_type(types, sites) && sites.iter().any(|p| site_matches(p, host))
+                }) {
+                    return *category;
+                }
+            }
             rules
                 .iter()
-                .find(|(_, types, sites)| {
-                    types.iter().any(|p| type_matches(p, ext))
-                        && (sites.is_empty()
-                            || host.is_some_and(|h| sites.iter().any(|p| site_matches(p, h))))
-                })
-                .map_or(Category::General, |(c, _, _)| *c)
+                .find(|(_, types, sites)| sites.is_empty() && accepts_type(types, sites))
+                .map_or(Category::General, |(category, _, _)| *category)
         })
     }
 
-    /// [`Self::of_site`] for a download the browser, the command line or the automation API
-    /// sent: its site is the page or Referer the command carries, else `url`'s host.
+    /// Check the download address first, then its originating page and Referer.
+    pub fn of_source(
+        file_name: &str,
+        url: &str,
+        page: Option<&str>,
+        referer: Option<&str>,
+    ) -> Category {
+        let direct = host_of(url);
+        let page = page.and_then(host_of);
+        let referer = referer.and_then(host_of);
+        Self::of_hosts(
+            file_name,
+            &[direct.as_deref(), page.as_deref(), referer.as_deref()],
+        )
+    }
+
     pub fn of_download(file_name: &str, url: &str, cmd: &mdm_ipc::Command) -> Category {
-        let host = site_host(cmd.page_url.as_deref(), cmd.referer.as_deref(), url);
-        Self::of_site(file_name, host.as_deref())
+        Self::of_source(
+            file_name,
+            url,
+            cmd.page_url.as_deref(),
+            cmd.referer.as_deref(),
+        )
     }
 
     /// The sites this category is limited to, as Options writes them; empty: every site.
@@ -888,6 +931,9 @@ pub struct Item {
     /// (or its one file, once known).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<RemoteSpec>,
+    /// Destination chosen while a direct download is running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_when_done: Option<PathBuf>,
     /// Safe deferred main name chosen in the progress window: applied in place once the
     /// download reaches `Status::Complete`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1660,26 +1706,15 @@ fn waiting_to_retry(s: &mdm_engine::Snapshot) -> bool {
             .any(|c| matches!(c.status, ConnStatus::Receiving | ConnStatus::Connecting))
 }
 
-/// How long the speed shown takes to settle on a new pace (seconds): its average follows the
-/// bytes with this time constant (#1176), about two thirds of the way in 3 s.
-pub const SPEED_TAU: f64 = 3.0;
+/// Time constant of the displayed transfer-rate average, in seconds.
+pub const SPEED_TAU: f64 = 1.0;
 /// The same for the global limiter's split between files and torrents (app.rs).
 pub const SPLIT_TAU: f64 = 2.0;
-/// How often the speed shown changes (seconds), with its time left: every download's on the
-/// same clock, so the list's rows and the total beside them change together (#1176).
-pub const SHOWN_EVERY: f64 = 0.5;
-/// How often the downloaded bytes and % shown in the list change (seconds): every 250 ms,
-/// like the list's redraw, whatever the mouse does. A frame for every mouse movement would
-/// otherwise make them race at 15-60 updates a second, then fall back to 4 when the pointer
-/// stops, and that contrast makes the steady 4 a second look stuck (#1441). The speed stays
-/// on its twice-a-second clock ([`SHOWN_EVERY`]).
-pub const SHOWN_PROGRESS_EVERY: f64 = 0.25;
-/// How often the list redraws while downloads run when the windows are drawn on the processor
-/// (WARP, llvmpipe: no graphics card, `renderer::on_processor`): a frame of the main window
-/// costs a good part of a core there, and four a second kept two cores busy for a download
-/// (#2637, #476). Once a second, on a tick of both clocks above (a whole number of each), so
-/// every figure shown moves with it.
-pub const ON_PROCESSOR_EVERY: f64 = 1.0;
+/// Speed, remaining time and download progress update together every 100 ms.
+pub const SHOWN_EVERY: f64 = 0.1;
+pub const SHOWN_PROGRESS_EVERY: f64 = SHOWN_EVERY;
+/// Software rendering is slower; cap its periodic refresh to five frames per second.
+pub const ON_PROCESSOR_EVERY: f64 = 0.2;
 /// No byte for this long (seconds): the speed is 0, not what is left of the average.
 const STILL: f64 = 5.0;
 
@@ -1702,7 +1737,7 @@ fn shown_epoch() -> Instant {
 
 /// The tick of the shown speeds' clock that `now` is in.
 fn shown_tick(now: Instant) -> u64 {
-    (now.saturating_duration_since(shown_epoch()).as_secs_f64() / SHOWN_EVERY) as u64
+    (now.saturating_duration_since(shown_epoch()).as_millis() / 100) as u64
 }
 
 /// How long from `now` to the next change of the shown speeds, a few milliseconds past it so the
@@ -1715,7 +1750,7 @@ pub fn until_shown(now: Instant) -> std::time::Duration {
 
 /// The tick of the shown progress clock ([`SHOWN_PROGRESS_EVERY`]) that `now` is in.
 fn progress_tick(now: Instant) -> u64 {
-    (now.saturating_duration_since(shown_epoch()).as_secs_f64() / SHOWN_PROGRESS_EVERY) as u64
+    shown_tick(now)
 }
 
 /// How long from `now` to the next tick of the shown progress clock, a few milliseconds
@@ -1887,6 +1922,15 @@ impl Item {
     /// The folder the download is saved in, as the list's **Save To** column and the preview
     /// pane's **Save To:** show it: the folder that holds its file (or a torrent's or a
     /// gallery's own folder).
+    /// The name the user selected, while the running transfer still uses its original path.
+    pub fn shown_file_name(&self) -> std::borrow::Cow<'_, str> {
+        self.move_when_done
+            .as_deref()
+            .and_then(Path::file_name)
+            .map(|name| name.to_string_lossy())
+            .unwrap_or_else(|| std::borrow::Cow::Borrowed(&self.file_name))
+    }
+
     pub fn save_folder(&self) -> &Path {
         self.dest.parent().unwrap_or(Path::new(""))
     }
@@ -2020,6 +2064,7 @@ impl Item {
             direct: false,
             remote: None,
             rename_on_complete: None,
+            move_when_done: None,
             preview_made: Vec::new(),
             preexisting_folder: false,
             moved_away: false,
@@ -2230,12 +2275,12 @@ impl Item {
                 // The guess's category was the address's: the real name's now (the file stays
                 // in the folder it was started in).
                 if guessed {
-                    let host = site_host(
+                    self.category = Category::of_source(
+                        &self.file_name,
+                        self.url.as_str(),
                         self.page.as_deref(),
                         self.referer.as_deref(),
-                        self.url.as_str(),
                     );
-                    self.category = Category::of_site(&self.file_name, host.as_deref());
                 }
             }
         }
@@ -3894,6 +3939,9 @@ mod tests {
         assert!(site_matches("*.a.com", "x.a.com"));
         assert!(site_matches("*.a.com", "a.com"), "the bare host too");
         assert!(!site_matches("*.a.com", "a.com.evil"));
+        assert!(site_matches("*uplod*", "s7.uplod.ir"));
+        assert!(site_matches("*uplod.ir*", "s7.uplod.ir"));
+        assert!(!site_matches("*uplod*", "example.com"));
         assert_eq!(
             host_of("https://www.A.com:8080/x").as_deref(),
             Some("a.com")
@@ -4434,7 +4482,7 @@ mod speed_tests {
         }
     }
 
-    /// It settles on a new pace: about two thirds of the way in three seconds, all of it in 15.
+    /// It settles on a new pace: about two thirds of the way in one second.
     #[test]
     fn it_settles_on_a_new_pace() {
         let (s, seen) = run(&every(0.25, 20.0), step);
@@ -4443,8 +4491,8 @@ mod speed_tests {
             "{}",
             s.average()
         );
-        let after_3 = seen.iter().find(|(t, ..)| *t >= 8.0).unwrap().1 / MB;
-        assert!((2.1..2.5).contains(&after_3), "{after_3}");
+        let after_one = seen.iter().find(|(t, ..)| *t >= 6.0).unwrap().1 / MB;
+        assert!((2.1..2.5).contains(&after_one), "{after_one}");
     }
 
     /// From the first figure on, the average is the speed, not a climb from 0; the wait for the
@@ -4476,10 +4524,10 @@ mod speed_tests {
         }
     }
 
-    /// The figure shown changes on the clock's ticks, twice a second, however often it is read;
+    /// The figure shown changes on the clock's ticks, ten times a second, however often it is read;
     /// the average moves under it meanwhile.
     #[test]
-    fn the_figure_shown_changes_twice_a_second() {
+    fn the_figure_shown_changes_ten_times_a_second() {
         // A speed that wobbles about 1 MB/s.
         let wobble = |t: f64| ((t + 0.5 * (1.0 - t.cos())) * MB) as u64;
         let (_, seen) = run(&every(0.04, 5.0), wobble);
@@ -4493,43 +4541,43 @@ mod speed_tests {
         // Between ticks the figure stays as it is.
         let within: Vec<_> = seen
             .iter()
-            .filter(|(t, ..)| (2.1..2.45).contains(t))
+            .filter(|(t, ..)| (2.11..2.2).contains(t))
             .collect();
         assert!(within.iter().all(|x| x.2 == within[0].2));
         assert!(within.first().unwrap().1 != within.last().unwrap().1);
         // The next frame is asked for as the clock ticks.
-        let wait = until_shown(at(2.3)).as_secs_f64();
-        assert!((0.2..0.21).contains(&wait), "{wait}");
+        let wait = until_shown(at(2.31)).as_secs_f64();
+        assert!((0.09..0.10).contains(&wait), "{wait}");
         assert_eq!(
-            shown_tick(at(2.3) + until_shown(at(2.3))),
-            shown_tick(at(2.6))
+            shown_tick(at(2.31) + until_shown(at(2.31))),
+            shown_tick(at(2.41))
         );
     }
 
-    /// The list's progress clock ticks every 250 ms, four times a second, however often
+    /// The list's progress clock ticks every 100 ms, ten times a second, however often
     /// it is read (#1441).
     #[test]
-    fn the_list_progress_changes_four_times_a_second() {
-        assert_eq!(SHOWN_PROGRESS_EVERY, 0.25);
+    fn the_list_progress_changes_ten_times_a_second() {
+        assert_eq!(SHOWN_PROGRESS_EVERY, 0.1);
         // On the processor, a tick of both clocks: a whole number of each (#2637).
         for every in [SHOWN_EVERY, SHOWN_PROGRESS_EVERY] {
             let n = ON_PROCESSOR_EVERY / every;
             assert_eq!(n, n.round());
         }
-        assert_eq!(progress_tick(at(0.1)), progress_tick(at(0.2)));
-        assert_ne!(progress_tick(at(0.2)), progress_tick(at(0.3)));
-        assert_eq!(progress_tick(at(1.0)), 4);
+        assert_eq!(progress_tick(at(0.11)), progress_tick(at(0.19)));
+        assert_ne!(progress_tick(at(0.19)), progress_tick(at(0.21)));
+        assert_eq!(progress_tick(at(1.0)), 10);
     }
 
     /// The next frame is asked for as the progress clock ticks, so a figure read on one
     /// tick never waits a whole tick after the one it missed (#1441).
     #[test]
     fn the_next_frame_is_asked_for_as_the_progress_clock_ticks() {
-        let wait = until_progress_tick(at(2.3)).as_secs_f64();
-        assert!((0.2..0.21).contains(&wait), "{wait}");
+        let wait = until_progress_tick(at(2.31)).as_secs_f64();
+        assert!((0.09..0.10).contains(&wait), "{wait}");
         assert_eq!(
-            progress_tick(at(2.3) + until_progress_tick(at(2.3))),
-            progress_tick(at(2.5))
+            progress_tick(at(2.31) + until_progress_tick(at(2.31))),
+            progress_tick(at(2.41))
         );
     }
 

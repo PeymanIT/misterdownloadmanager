@@ -3,9 +3,9 @@
 //! error envelope (`{"error", "error_code"}` with the HTTP status). Nothing here is copied from
 //! the service; the shapes are the documented ones.
 //!
-//! - Tokens (`Authorization: Bearer …`): `good` (or `good-…`) is a premium account, `free` a
+//! - Tokens (`Authorization: Bearer â€¦`): `good` (or `good-â€¦`) is a premium account, `free` a
 //!   free one, and the
-//!   device flow's access tokens (`at-…`) are premium. Anything else is refused (code 8).
+//!   device flow's access tokens (`at-â€¦`) are premium. Anything else is refused (code 8).
 //! - The fake file host: `http://hoster.test/file/<size>/<name>[?flags]`. Its direct link is the
 //!   lab's own `/gen/<size>/<name>`, the same bytes on every unlock of the same link. Flags:
 //!   `gone=1` (the file is unavailable, 24), `down=1` (the host is down, 19), `chunks=N` (the
@@ -50,7 +50,7 @@ fn account(headers: &HeaderMap) -> Option<bool> {
         .ok()?
         .strip_prefix("Bearer ")?;
     match token {
-        // `good-…`: a premium token a test can look for in logs (it must never be there).
+        // `good-â€¦`: a premium token a test can look for in logs (it must never be there).
         t if t == "good" || t.starts_with("good-") => Some(true),
         "free" => Some(false),
         t if t.starts_with("at-") => Some(true),
@@ -230,7 +230,7 @@ pub async fn disable(headers: HeaderMap) -> Response {
 
 // ---- AllDebrid (#44 phase 2), as https://docs.alldebrid.com/ documents it ----------------------
 //
-// Envelopes `{"status":"success","data":…}` / `{"status":"error","error":{"code","message"}}`
+// Envelopes `{"status":"success","data":â€¦}` / `{"status":"error","error":{"code","message"}}`
 // (HTTP 200). Tokens: `good` premium, `free` not. Links as Real-Debrid's fake, plus
 // `delayed=N`: the link is "being generated" for N polls of `link/delayed`. The PIN is allowed
 // after two polls of `pin/check`, giving the apikey `good`.
@@ -258,7 +258,7 @@ fn bearer(headers: &HeaderMap) -> Option<bool> {
         .ok()?
         .strip_prefix("Bearer ")?
     {
-        // `good-…`: a premium token a test can look for in logs (it must never be there).
+        // `good-â€¦`: a premium token a test can look for in logs (it must never be there).
         t if t == "good" || t.starts_with("good-") => Some(true),
         "free" => Some(false),
         _ => None,
@@ -419,7 +419,7 @@ pub async fn ad_pin_check(body: Bytes) -> Response {
 
 // ---- Premiumize (#44 phase 2), as https://www.premiumize.me/api documents it ------------------
 //
-// `{"status":"success",…}` / `{"status":"error","message","code"}`, HTTP 200 for business
+// `{"status":"success",â€¦}` / `{"status":"error","message","code"}`, HTTP 200 for business
 // errors. Tokens `good` (premium) and `free`. Its service "hostertest" has the alias hoster.test.
 
 fn pm_error(code: &str) -> Response {
@@ -477,7 +477,7 @@ pub async fn pm_directdl(headers: HeaderMap, body: Bytes) -> Response {
 //
 // One address, `POST /md/api.php?action=NAME`, the parameters (the token, user name and
 // password too) in the form, as MDM sends them. Every answer has `response_code`: "ok", or the
-// error's code and `response_text`, with HTTP 200. Keys `good` (or `good-…`, premium) and `free`;
+// error's code and `response_text`, with HTTP 200. Keys `good` (or `good-â€¦`, premium) and `free`;
 // the user `labuser` (premium) or `freeuser` signs in with the password `labpass`, and each
 // sign-in replaces the user's last token ("valid until the next connection attempt").
 
@@ -506,7 +506,7 @@ fn md_token(form: &HashMap<String, String>) -> Option<bool> {
     Some(user == "labuser")
 }
 
-/// `POST /md/api.php?action=…`.
+/// `POST /md/api.php?action=â€¦`.
 pub async fn md_api(
     Query(q): Query<HashMap<String, String>>,
     headers: HeaderMap,
@@ -572,5 +572,42 @@ pub async fn md_api(
             }
         }
         _ => md_error("UNKNOWN_ACTION", "This action is unknown"),
+    }
+}
+
+pub async fn dl_account(headers: HeaderMap) -> Response {
+    let Some(premium) = bearer(&headers) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(json!({"success":false,"error":"badToken"})),
+        )
+            .into_response();
+    };
+    axum::Json(
+        json!({"success":true,"value":{"username":"lab","accountType":u8::from(premium),
+        "premiumLeft":if premium { 86400 } else { 0 }}}),
+    )
+    .into_response()
+}
+
+pub async fn dl_hosts() -> Response {
+    axum::Json(json!({"success":true,"value":[{"status":1,"domains":[HOSTER]}]})).into_response()
+}
+
+pub async fn dl_add(headers: HeaderMap, body: Bytes) -> Response {
+    if bearer(&headers) != Some(true) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(json!({"success":false,"error":"badToken"})),
+        )
+            .into_response();
+    }
+    let form: HashMap<String, String> = serde_urlencoded::from_bytes(&body).unwrap_or_default();
+    let link = form.get("url").and_then(|link| url::Url::parse(link).ok());
+    match link.as_ref().map(|link| direct_for(&headers, link)) {
+        Some(Ok((size, name, direct))) => axum::Json(json!({"success":true,
+            "value":{"name":name,"downloadUrl":direct,"size":size,"chunk":4}}))
+        .into_response(),
+        _ => axum::Json(json!({"success":false,"error":"fileNotFound"})).into_response(),
     }
 }

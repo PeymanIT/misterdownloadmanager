@@ -119,6 +119,54 @@ struct Own {
     open: AtomicU32,
     /// One permit per connection that ends: one slot freed, one waiting connection tries.
     ended: Notify,
+    rate_limit: Mutex<Option<RateLimit>>,
+}
+
+/// Shared by all downloads to this server after an HTTP 429. Requests resume one
+/// at a time, with a gap between starts, while the server recovers.
+#[derive(Debug)]
+struct RateLimit {
+    next: tokio::time::Instant,
+    until: tokio::time::Instant,
+}
+
+const RATE_LIMIT_GAP: Duration = Duration::from_secs(1);
+const RATE_LIMIT_RECOVERY: Duration = Duration::from_secs(60);
+
+pub(crate) fn rate_limited(server: &str, after: Option<Duration>) {
+    let own = own(server);
+    let mut limit = own.rate_limit.lock().unwrap();
+    let now = tokio::time::Instant::now();
+    let delay = after
+        .unwrap_or(Duration::from_secs(5))
+        .max(Duration::from_secs(3));
+    let next = now.checked_add(delay).unwrap_or(now + RATE_LIMIT_RECOVERY);
+    let next = limit.as_ref().map_or(next, |old| old.next.max(next));
+    *limit = Some(RateLimit {
+        next,
+        until: next.checked_add(RATE_LIMIT_RECOVERY).unwrap_or(next),
+    });
+}
+
+pub(crate) async fn wait_rate_limit(server: &str) {
+    let own = own(server);
+    loop {
+        let until = {
+            let mut limit = own.rate_limit.lock().unwrap();
+            let Some(rate) = limit.as_mut() else { return };
+            let now = tokio::time::Instant::now();
+            if now >= rate.until {
+                *limit = None;
+                return;
+            }
+            if now >= rate.next {
+                rate.next = now + RATE_LIMIT_GAP;
+                return;
+            }
+            rate.next
+        };
+        tokio::time::sleep_until(until).await;
+    }
 }
 
 fn own(server: &str) -> Arc<Own> {
@@ -174,6 +222,22 @@ pub(crate) async fn own_connection_ends(server: &str, most: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_429_pauses_the_server_and_spaces_its_next_requests() {
+        let server = "rate-limit-test.invalid:443";
+        let began = tokio::time::Instant::now();
+        rate_limited(server, Some(Duration::from_secs(7)));
+        wait_rate_limit("other-server.invalid:443").await;
+        assert_eq!(began.elapsed(), Duration::ZERO);
+        wait_rate_limit(server).await;
+        assert_eq!(began.elapsed(), Duration::from_secs(7));
+        wait_rate_limit(server).await;
+        assert_eq!(began.elapsed(), Duration::from_secs(8));
+        rate_limited(server, Some(Duration::from_secs(12)));
+        wait_rate_limit(server).await;
+        assert_eq!(began.elapsed(), Duration::from_secs(20));
+    }
 
     #[test]
     fn refusals_teach_the_most_that_worked() {

@@ -54,7 +54,7 @@ themed! {
 /// downloading time) and "Average speed" (#2433: what came in over that time) are the last slots:
 /// a saved layout is indexed by slot, so a new column must not take a slot an older build already
 /// meant something else by.
-pub const COLS: usize = 16;
+pub const COLS: usize = 18;
 pub const TITLES: [&str; COLS] = [
     "File Name",
     // i18n: column title: one letter for Queue (the column is narrow)
@@ -84,6 +84,8 @@ pub const TITLES: [&str; COLS] = [
     "Download duration",
     // i18n: column title: the download's average speed over the time it was active (what came in, divided by its Download duration)
     "Average speed",
+    "URL",
+    "Host",
 ];
 /// The "Status" column's data slot.
 pub const STATUS: usize = 3;
@@ -146,8 +148,11 @@ pub const SAVE_TO: usize = 13;
 /// `HH:MM:SS`). Hidden by default after Time left.
 pub const DURATION: usize = 14;
 /// The "Average speed" column's data slot (#2433): what came in over the download's active time
-/// (Download duration). Last slot, hidden by default after Download duration.
+/// (Download duration). Hidden by default after Download duration.
 pub const AVG_SPEED: usize = 15;
+/// The download address and its registrable domain.
+pub const URL: usize = 16;
+pub const HOST: usize = 17;
 
 /// IDM's default column widths (and ours for Added, room for a 12-hour clock's
 /// `Oct 28 9:05:01 AM 2026`, Source, Peers, Share ratio and Upload speed). Status is wider than
@@ -160,19 +165,20 @@ pub const AVG_SPEED: usize = 15;
 /// to "Average spe…" on Linux).
 pub const DEFAULT_WIDTHS: [f32; COLS] = [
     150.0, 20.0, 75.0, 148.0, 75.0, 95.0, 65.0, 200.0, 145.0, 62.0, 64.0, 92.0, 100.0, 220.0,
-    150.0, 125.0,
+    150.0, 125.0, 280.0, 140.0,
 ];
 /// Default display order: Source first, then IDM's (Download duration and Average speed after
 /// Time left), a
 /// torrent's three columns after its rate, and Added after Last Try Date.
 const DEFAULT_ORDER: [usize; COLS] = [
-    SOURCE, 0, 1, 2, 3, 4, DURATION, AVG_SPEED, 5, UPLOAD, PEERS, RATIO, 6, ADDED, 7, SAVE_TO,
+    SOURCE, 0, 1, 2, 3, 4, DURATION, AVG_SPEED, 5, UPLOAD, PEERS, RATIO, 6, ADDED, 7, SAVE_TO, URL,
+    HOST,
 ];
 /// Default visibility by data slot: every column shown except Download duration (#2116) and
 /// Average speed (#2433).
 const DEFAULT_VISIBLE: [bool; COLS] = [
     true, true, true, true, true, true, true, true, true, true, true, true, true, true, false,
-    false,
+    false, true, true,
 ];
 
 use crate::columns::MIN_WIDTH;
@@ -435,6 +441,11 @@ impl ListState {
                 .position(|c| *c == DURATION)
                 .map_or(l.order.len(), |p| p + 1);
             l.order.insert(at, AVG_SPEED);
+        }
+        for col in [URL, HOST] {
+            if !l.order.contains(&col) {
+                l.order.push(col);
+            }
         }
         let mut seen = l.order.clone();
         seen.sort_unstable();
@@ -1638,7 +1649,9 @@ fn cell_text(col: usize, s: &str) -> String {
     match col {
         0 | 7 => crate::i18n::isolate(s),
         // Dates, rates, peer counts, ratios and compact durations (02:35) read left to right.
-        6 | ADDED | UPLOAD | PEERS | RATIO | DURATION | AVG_SPEED => crate::i18n::ltr(s),
+        6 | ADDED | UPLOAD | PEERS | RATIO | DURATION | AVG_SPEED | URL | HOST => {
+            crate::i18n::ltr(s)
+        }
         _ => s.to_owned(),
     }
 }
@@ -2170,6 +2183,8 @@ mod tests {
         assert_eq!(TITLES[DURATION], "Download duration");
         assert_eq!(TITLES[PEERS], "Peers");
         assert_eq!(TITLES[RATIO], "Share ratio");
+        assert_eq!(TITLES[URL], "URL");
+        assert_eq!(TITLES[HOST], "Host");
     }
 
     #[test]
@@ -2218,6 +2233,30 @@ mod tests {
     /// #2433: a layout saved before "Average speed" (15 slots) keeps everything it had and gets
     /// the new column after Download duration, hidden, at its default width.
     #[test]
+    fn a_layout_saved_before_url_and_host_keeps_its_columns_and_filters() {
+        let mut st = ListState::default();
+        let mut saved = st.layout();
+        saved.order.retain(|col| *col < URL);
+        saved.widths.truncate(URL);
+        saved.visible.truncate(URL);
+        saved.widths[0] = 250.0;
+        saved.visible[SAVE_TO] = false;
+        st.apply(saved);
+        assert_eq!(st.widths[0], 250.0);
+        assert!(!st.visible[SAVE_TO]);
+        assert_eq!(&st.order[COLS - 2..], &[URL, HOST]);
+        assert!(st.visible[URL] && st.visible[HOST]);
+        let mut item = row("Web", "Complete", "file.mp4", false);
+        item.cells[URL] = "https://s7.uplod.ir:182/file.mp4".into();
+        item.cells[HOST] = "uplod.ir".into();
+        st.filters[HOST] = Some(Filter::Text("UPLOD.IR".into()));
+        st.filters[URL] = Some(Filter::Text("s7.uplod.ir".into()));
+        assert!(matches(&st, &item));
+        st.filters[URL] = Some(Filter::Text("other.example".into()));
+        assert!(!matches(&st, &item));
+    }
+
+    #[test]
     fn a_layout_saved_before_average_speed_gets_it_hidden_after_duration() {
         let mut st = ListState::default();
         st.apply(Layout {
@@ -2263,7 +2302,7 @@ mod tests {
             st.order,
             [
                 0, SOURCE, 2, 1, 3, 5, 4, DURATION, AVG_SPEED, UPLOAD, PEERS, RATIO, 6, ADDED, 7,
-                SAVE_TO
+                SAVE_TO, URL, HOST
             ]
         );
         assert_eq!(st.widths[0], 240.0);
@@ -2304,7 +2343,7 @@ mod tests {
             st.order,
             [
                 SOURCE, 0, 2, 1, 3, 4, DURATION, AVG_SPEED, 5, UPLOAD, PEERS, RATIO, 6, ADDED, 7,
-                SAVE_TO
+                SAVE_TO, URL, HOST
             ]
         );
         assert_eq!(st.widths[0], 200.0, "the saved widths stay");
@@ -2412,7 +2451,7 @@ mod tests {
             st.order,
             [
                 SOURCE, 0, 1, 2, 3, 4, DURATION, AVG_SPEED, 5, UPLOAD, PEERS, RATIO, 6, ADDED, 7,
-                SAVE_TO
+                SAVE_TO, URL, HOST
             ]
         );
         assert!(st.widths[UPLOAD] > 0.0 && st.widths[PEERS] > 0.0 && st.widths[RATIO] > 0.0);
@@ -2452,7 +2491,7 @@ mod tests {
             st.order,
             [
                 SOURCE, 0, 1, 2, 3, 4, DURATION, AVG_SPEED, 5, UPLOAD, PEERS, RATIO, 6, ADDED, 7,
-                SAVE_TO
+                SAVE_TO, URL, HOST
             ]
         );
         assert_eq!(

@@ -619,7 +619,7 @@ impl Progress {
     pub fn show(&mut self, ctx: &egui::Context, item: &Item, snap: Option<&Snapshot>) -> Action {
         crate::crash::window("progress");
         let frac = item.fraction();
-        let title = window_title(frac, &item.file_name);
+        let title = window_title(frac, &item.shown_file_name());
         // The bar and the segment map glide between the figures (the text shows them as they
         // are): frames come faster for that only while the download runs and its figures move.
         let segments: Vec<(u64, u64)> = match snap {

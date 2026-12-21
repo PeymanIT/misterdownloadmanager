@@ -6,6 +6,12 @@
 // Also embeds the exe's icon (Explorer, taskbar before the window sets its own) and version
 // info.
 fn main() {
+    let package_version = std::env::var("CARGO_PKG_VERSION").expect("Cargo package version");
+    let display = match package_version.split_once("+fork.") {
+        Some((base, revision)) => format!("{base}.{revision}"),
+        None => package_version,
+    };
+    println!("cargo:rustc-env=MDM_DISPLAY_VERSION={display}");
     catalogs();
     commit();
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();

@@ -1421,21 +1421,17 @@ async fn no_range_server_uses_one_connection() {
     assert_eq!(complete[0].range, None, "the probe is a plain GET");
 }
 
-/// #1859: a server without ranges whose probe stops partway starts over on one connection, and a
-/// kind of file that is never a web page (a .zip) has its first bytes read before it is written
-/// (#701). Those bytes count toward the size the answer announced: the whole file isn't taken
-/// for a short one.
+/// If a single connection is interrupted, keep the already downloaded prefix and
+/// resume it when the server starts honoring byte ranges again.
 #[tokio::test]
-async fn a_fresh_start_on_one_connection_counts_the_bytes_read_first() {
-    // The probe holds back the byte at 1 MiB until the engine knows the server has no ranges,
-    // then goes on and is cut at 2 MiB (its own drop, set when it was asked): the download has
-    // to start over, under faults that let the new answer through whole.
+async fn a_fresh_start_on_one_connection_keeps_its_partial_data() {
     let s = server("no_range=true&rate=8M&stall_at=1M&drop_after=2M").await;
     let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("pack.zip");
     let req = Request {
         url: s.url("/gen/3M/pack.zip?seed=59").parse().unwrap(),
         headers: Default::default(),
-        dest: Destination::Dir(dir.path().to_owned()),
+        dest: Destination::File(dest.clone()),
     };
     let dl = Download::start(req, fast_opts());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -1447,31 +1443,24 @@ async fn a_fresh_start_on_one_connection_counts_the_bytes_read_first() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     s.set_faults(Faults::parse("no_range=true&rate=8M").unwrap());
-    let out = dl.wait().await.expect("download succeeds");
-    assert_eq!(out.size, 3 << 20);
+    let err = dl.wait().await.unwrap_err();
+    assert!(matches!(err, mdm_engine::Error::RangesUnavailable), "{err}");
+    let state = mdm_engine::state::state_path(&dest);
+    let saved = mdm_engine::state::ResumeState::load(&state).unwrap();
+    assert!(saved.downloaded() > 0 && saved.downloaded() < saved.size);
+    s.set_faults(Faults::parse("rate=8M").unwrap());
+    s.clear_log();
+    let out = Download::resume(state, Default::default(), fast_opts())
+        .unwrap()
+        .wait()
+        .await
+        .expect("resumes the saved prefix");
     let mut want = vec![0; 3 << 20];
     content::fill(59, 0, &mut want);
+    assert_eq!(std::fs::read(&out.path).unwrap(), want);
     assert!(
-        std::fs::read(&out.path).unwrap() == want,
-        "content mismatch"
-    );
-    tokio::time::timeout(SETTLE, s.settled())
-        .await
-        .expect("every request ends");
-    let log = s.log();
-    let requests: Vec<_> = log
-        .iter()
-        .map(|e| (e.range.clone(), e.outcome.clone(), e.bytes_sent))
-        .collect();
-    // The probe and the fresh start: plain GETs, the last one sent whole.
-    assert!(
-        log.iter().filter(|e| e.range.is_none()).count() >= 2,
-        "{requests:#?}"
-    );
-    assert!(
-        log.iter()
-            .any(|e| e.range.is_none() && e.outcome == "complete"),
-        "{requests:#?}"
+        s.log().iter().all(|e| e.range.is_some()),
+        "resume must ask for ranges"
     );
 }
 
@@ -2011,6 +2000,23 @@ async fn resume_or_start_finds_its_state_beside_the_caller() {
     .unwrap();
     assert_eq!(out.path, fresh);
     assert!(std::fs::read(&fresh).unwrap() == want, "downloaded whole");
+
+    // A partial file without metadata must never be overwritten by Resume.
+    let orphan = dir.path().join("orphan.bin");
+    let orphan_part = mdm_engine::naming::part_path(&orphan);
+    std::fs::write(&orphan_part, b"saved bytes").unwrap();
+    let err = Download::resume_or_start(
+        mdm_engine::state::state_path(&orphan),
+        req(Destination::File(orphan)),
+        fast_opts(),
+        None,
+        11,
+    )
+    .wait()
+    .await
+    .unwrap_err();
+    assert!(matches!(err, mdm_engine::Error::BadState(_)), "{err}");
+    assert_eq!(std::fs::read(&orphan_part).unwrap(), b"saved bytes");
 
     // A state that doesn't read: failed, its data there as it was.
     let broken = dir.path().join("broken.bin");

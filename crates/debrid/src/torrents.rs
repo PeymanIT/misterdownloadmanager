@@ -7,7 +7,7 @@
 //! - Real-Debrid: `torrents/addMagnet`, `torrents/info/{id}`, `torrents/selectFiles/{id}`
 //!   (`files=all`, or the ids of the files ticked in Add torrent), `torrents/delete/{id}`; the finished torrent's `links` are its own hoster
 //!   links, unrestricted as any (`unrestrict/link`).
-//! - AllDebrid: `v4/magnet/upload` (`magnets[]`), `v4.1/magnet/status` (`statusCode` 0–3 working,
+//! - AllDebrid: `v4/magnet/upload` (`magnets[]`), `v4.1/magnet/status` (`statusCode` 0â€“3 working,
 //!   4 ready, 5 and up failed), `v4/magnet/files` (`id[]`, a tree of `n`/`s`/`l`/`e`),
 //!   `v4/magnet/delete`; the files' links are unlocked as any (`link/unlock`).
 //! - Premiumize: `transfer/create` (`src`), `transfer/list`, `folder/list` (walked) or
@@ -73,7 +73,7 @@ impl Session {
                 alldebrid::add_magnet(&self.http, &self.token(None).await?, magnet).await
             }
             // Never asked: `torrent_account` skips it.
-            ServiceKind::MegaDebrid => Err(Fault::Unsupported),
+            ServiceKind::MegaDebrid | ServiceKind::DebridLink => Err(Fault::Unsupported),
             ServiceKind::Premiumize => {
                 premiumize::create(&self.http, &self.token(None).await?, magnet).await
             }
@@ -99,7 +99,7 @@ impl Session {
                 alldebrid::magnet_status(&self.http, &self.token(None).await?, id).await
             }
             // Never asked: `torrent_account` skips it.
-            ServiceKind::MegaDebrid => Err(Fault::Unsupported),
+            ServiceKind::MegaDebrid | ServiceKind::DebridLink => Err(Fault::Unsupported),
             ServiceKind::Premiumize => {
                 premiumize::transfer_status(&self.http, &self.token(None).await?, id).await
             }
@@ -131,7 +131,7 @@ impl Session {
                 alldebrid::magnet_delete(&self.http, &self.token(None).await?, id).await
             }
             // Never asked: `torrent_account` skips it.
-            ServiceKind::MegaDebrid => Err(Fault::Unsupported),
+            ServiceKind::MegaDebrid | ServiceKind::DebridLink => Err(Fault::Unsupported),
             ServiceKind::Premiumize => {
                 premiumize::transfer_delete(&self.http, &self.token(None).await?, id).await
             }
