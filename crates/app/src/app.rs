@@ -30086,6 +30086,7 @@ mod delete_tests {
         let dir = tempfile::tempdir().unwrap();
         let (items, files) = three(dir.path());
         let mut app = app_from_052(items, true);
+        app.settings.delete_selected_files_too = true;
         let ctx = egui::Context::default();
         app.run(Cmd::DeleteCompleted, None, &ctx);
         let ask = asked(&app);
@@ -30095,7 +30096,7 @@ mod delete_tests {
         app.confirmed_delete(true, false);
         assert!(app.deleter.finish(Duration::from_secs(10)));
         assert!(!files[0].exists() && !files[1].exists());
-        // The next Delete starts unticked again.
+        // Delete Completed must preserve the separate ordinary Delete preference.
         app.run(Cmd::Remove, Some(3), &ctx);
         assert!(asked(&app).files, "the separate Delete preference was kept");
         app.confirm_delete = None;

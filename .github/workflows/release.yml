@@ -924,18 +924,14 @@ jobs:
       pull-requests: read
       id-token: write # build provenance: signs the attestation (Sigstore, keyless)
       attestations: write # build provenance: stores it on the repository
-    # x64 Windows is checked below by its files: the Windows job's result says failure when any
-    # processor's build failed, and only x64's must be there. With SignPath, nothing is published
-    # unless the installers' signing request (the last one) succeeded.
+    # Publish only after every platform matrix succeeds, and after installer signing when enabled.
     if: >-
       always() && startsWith(github.ref, 'refs/tags/') &&
       needs.windows.result == 'success' && needs.windows7.result == 'success' &&
       needs.linux.result == 'success' && needs.macos.result == 'success' &&
       needs.extension.result == 'success' && needs.signing.result == 'success' &&
       (needs.signing.outputs.policy == '' || needs.sign-windows-installers.result == 'success')
-    # Windows 7's build (windows7) as another processor's: publish waits for it to finish (or time
-    # out, 90 minutes), and its failure doesn't stop the release (always() above): its files are in
-    # the release when it built.
+    # Wait for the Windows 7 build alongside all other supported platform builds.
     needs: [signing, windows, windows7, sign-windows-installers, extension, linux, macos]
     runs-on: ubuntu-latest
     steps:
