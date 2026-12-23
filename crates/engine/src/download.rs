@@ -7293,7 +7293,10 @@ async fn worker(ctx: Arc<Ctx>, id: WorkerId, mut first: Option<Body>) -> Result<
                 }
                 failures += 1;
                 since.get_or_insert_with(std::time::Instant::now);
-                let recoverable = e.silent() || matches!(e, Error::RangesUnavailable);
+                // A changed CDN validator gets an immediate first retry with the new
+                // validator. Back off when range failures recur, or a request times out.
+                let recoverable =
+                    e.silent() || (failures > 1 && matches!(e, Error::RangesUnavailable));
                 let still_recovering =
                     e.silent() && since.is_some_and(|started| started.elapsed() < DOWN_PATIENCE);
                 if !still_recovering && !keep_trying(&ctx.opts, failures, &e, since) {
