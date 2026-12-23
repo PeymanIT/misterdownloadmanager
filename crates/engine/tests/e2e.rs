@@ -2008,7 +2008,10 @@ async fn resume_or_start_finds_its_state_beside_the_caller() {
     let err = Download::resume_or_start(
         mdm_engine::state::state_path(&orphan),
         req(Destination::File(orphan)),
-        fast_opts(),
+        Options {
+            preserve_orphan_partial: true,
+            ..fast_opts()
+        },
         None,
         11,
     )

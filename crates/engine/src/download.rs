@@ -242,6 +242,8 @@ pub struct Options {
     /// page: a web page in its place is the site's (a countdown, a captcha), never the file
     /// (#701, `expects_other_file`).
     pub expected_size: Option<u64>,
+    /// A caller with saved progress must keep an orphaned partial file if its state is missing.
+    pub preserve_orphan_partial: bool,
     /// From the browser: the title of the page a media file was played on (#800). A download
     /// the engine names ([`Destination::Dir`]) whose address names nothing (a script, a bare id,
     /// `videoplayback`) is named by it ([`naming::answer_name`]).
@@ -365,6 +367,7 @@ impl Default for Options {
             on_file_created: None,
             expected_type: None,
             expected_size: None,
+            preserve_orphan_partial: false,
             page_title: None,
             page: None,
             request_cap: None,
@@ -2104,6 +2107,7 @@ impl Download {
                     Found::Unavailable(dir) => Err(Error::DestinationUnavailable(dir)),
                     Found::Nothing { folder } => {
                         if let Destination::File(dest) | Destination::Free(dest) = &req.dest
+                            && opts.preserve_orphan_partial
                             && shown > 0
                             && std::fs::metadata(naming::part_path(dest)).is_ok_and(|m| m.len() > 0)
                         {
@@ -3680,7 +3684,14 @@ async fn run_fresh(
         },
         s => return Err(Error::Status(s)),
     };
-    if size.is_none() && head.status == StatusCode::OK && browser.is_none() && opts.post.is_none() {
+    // An unsolicited second request can interrupt a live stream or consume a one-time link.
+    // Only refine an unknown transfer length here when the caller already knows this is a file.
+    if size.is_none()
+        && opts.expected_size.is_some()
+        && head.status == StatusCode::OK
+        && browser.is_none()
+        && opts.post.is_none()
+    {
         size = cancellable(cancel, async {
             Ok(range_total(&client0, &head, &headers, &opts).await)
         })

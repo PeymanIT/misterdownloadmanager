@@ -883,7 +883,8 @@ jobs:
 
   macos:
     needs: geo
-    runs-on: macos-latest
+    # Build both Rust targets on Intel while the Apple Silicon runner pool is constrained.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -903,8 +904,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: release-${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
-          restore-keys: release-${{ runner.os }}-cargo-
+          key: release-${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: release-${{ runner.os }}-${{ runner.arch }}-cargo-
 
       - name: Apple Silicon and Intel .dmg
         env:

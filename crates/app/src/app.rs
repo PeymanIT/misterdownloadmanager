@@ -7530,6 +7530,8 @@ impl App {
         // The file at its place, chosen to be replaced (#1088): replaced as it completes, on a
         // first start and on a resume alike. A place moved since doesn't replace anything.
         opts.replace_existing = item.replaces();
+        opts.preserve_orphan_partial = true;
+        opts.expected_size = opts.expected_size.or(item.size);
         // An archive (or a name still to come from the server) keeps its last resume state as
         // it completes: its test may find damage to download again from it (#1661).
         opts.keep_state = crate::archtest::tested_name(&item.file_name) || item.name_from_url;
