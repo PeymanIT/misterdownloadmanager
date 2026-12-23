@@ -2223,7 +2223,7 @@ mod tests {
             sort: None,
             status_fits: None,
         });
-        assert_eq!(st.order.last(), Some(&SAVE_TO));
+        assert_eq!(&st.order[COLS - 3..], &[SAVE_TO, URL, HOST]);
         assert!(st.visible[SAVE_TO]);
         assert_eq!(st.widths[SAVE_TO], DEFAULT_WIDTHS[SAVE_TO]);
         assert!(!st.visible[DURATION], "Download duration starts hidden");

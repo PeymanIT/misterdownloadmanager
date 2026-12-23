@@ -928,7 +928,9 @@ jobs:
     # processor's build failed, and only x64's must be there. With SignPath, nothing is published
     # unless the installers' signing request (the last one) succeeded.
     if: >-
-      always() && startsWith(github.ref, 'refs/tags/') && needs.windows.result != 'cancelled' &&
+      always() && startsWith(github.ref, 'refs/tags/') &&
+      needs.windows.result == 'success' && needs.windows7.result == 'success' &&
+      needs.linux.result == 'success' && needs.macos.result == 'success' &&
       needs.extension.result == 'success' && needs.signing.result == 'success' &&
       (needs.signing.outputs.policy == '' || needs.sign-windows-installers.result == 'success')
     # Windows 7's build (windows7) as another processor's: publish waits for it to finish (or time
@@ -1059,14 +1061,24 @@ jobs:
             --before $before --after $after --out $notes
           if ($LASTEXITCODE) { throw "the release notes couldn't be made (tools/release/notes.py)" }
           Write-Output $made
-          if ("$made" -like "notes: none*") {
-            gh release create "${{ github.ref_name }}" --latest --title $title --notes-file $notes --generate-notes $all
+          # A fork can rebuild an already-published release. Preserve its edited notes and
+          # replace its packages only after the new builds and checksums are ready.
+          $tag = "${{ github.ref_name }}"
+          gh release view $tag --json id 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $all --clobber
+            if ($LASTEXITCODE) { throw "uploading rebuilt release assets failed" }
+            gh release edit $tag --latest --draft=false
+          } elseif ("$made" -like "notes: none*") {
+            gh release create $tag --latest --title $title --notes-file $notes --generate-notes $all
           } else {
-            gh release create "${{ github.ref_name }}" --latest --title $title --notes-file $notes $all
+            gh release create $tag --latest --title $title --notes-file $notes $all
           }
-          # The website links to the latest published release: rebuild it now that the files are
-          # there (a release made with this token starts no workflow by itself).
-          gh workflow run pages.yml --ref main
+          if ($LASTEXITCODE) { throw "publishing the release failed" }
+          # The official website consumes upstream releases. Fork releases do not rebuild it.
+          if ($env:GITHUB_REPOSITORY -eq 'anefzaoui/misterdownloadmanager') {
+            gh workflow run pages.yml --ref main
+          }
 
   docker:
     # A published Docker image for servers and NAS systems: docker.yml, which also builds an

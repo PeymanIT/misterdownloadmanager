@@ -3130,6 +3130,7 @@ impl FileInfo {
                     let probe = Arc::new(Mutex::new(None));
                     let (slot, url, ctx) = (probe.clone(), new.url.clone(), ctx.clone());
                     let (headers, opts) = (request.headers.clone(), request.opts.clone());
+                    let initial_info = info.clone();
                     let task = rt.spawn(async move {
                         let mut info = info;
                         info.size = if aparat {
@@ -3148,7 +3149,7 @@ impl FileInfo {
                             slot: probe,
                             task: Some(task),
                         },
-                        None,
+                        Some(Ok(initial_info)),
                     )
                 } else {
                     (Probe::default(), Some(Ok(info)))
@@ -3771,9 +3772,6 @@ impl FileInfo {
     /// The look-up's answer, once it came: Save As takes the name it gives, in the folder it
     /// starts in (`/p`'s or the category's, [`Self::start_folder`]), unless Save As was edited.
     fn take_probe(&mut self) {
-        if self.info.is_some() {
-            return;
-        }
         let Some(res) = self.probe.slot.lock().unwrap().take() else {
             return;
         };

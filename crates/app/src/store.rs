@@ -34,7 +34,7 @@ struct ListFile {
     items: Vec<Item>,
     #[serde(default)]
     columns: Option<Layout>,
-    #[serde(default = "earlier_settings")]
+    #[serde(default = "earlier_settings", deserialize_with = "read_fork_settings")]
     settings: Settings,
     #[serde(default)]
     queues: Vec<Queue>,
@@ -45,6 +45,20 @@ struct ListFile {
     /// The MDM that saved it (its version, `0.6.1`); none before 0.6.1 (#3043).
     #[serde(default)]
     saved_by: Option<String>,
+}
+
+/// Migrate the previous fork's independent Delete preference without inheriting the
+/// unsafe legacy upstream setting from lists that predate Delete Completed preferences.
+fn read_fork_settings<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Settings, D::Error> {
+    let mut value = serde_json::Value::deserialize(d)?;
+    if let Some(fields) = value.as_object_mut()
+        && fields.contains_key("confirm_delete_completed")
+        && !fields.contains_key("delete_selected_files_too")
+        && let Some(old) = fields.remove("delete_files_too")
+    {
+        fields.insert("delete_selected_files_too".into(), old);
+    }
+    serde_json::from_value(value).map_err(serde::de::Error::custom)
 }
 
 /// A list without settings is an earlier version's: no first start (category folders).

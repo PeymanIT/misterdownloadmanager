@@ -367,6 +367,21 @@ pub const NAMES: &[(&str, &str, How)] = &[
         How::Plain,
     ),
     (
+        "confirm_delete_completed",
+        crate::i18n::mark("Confirm before deleting completed downloads"),
+        How::Plain,
+    ),
+    (
+        "delete_completed_files_too",
+        crate::i18n::mark("Delete Completed: also delete files from disk"),
+        How::Plain,
+    ),
+    (
+        "delete_selected_files_too",
+        crate::i18n::mark("Delete: also delete files from disk"),
+        How::Plain,
+    ),
+    (
         "delete_unfinished_files",
         // i18n: Import settings: Delete's last answer: an unfinished download's parts are deleted from the disk too
         crate::i18n::mark("Delete unfinished parts from the disk too"),

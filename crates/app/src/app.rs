@@ -8116,7 +8116,7 @@ impl App {
         let remembered_files = if completed_only {
             self.settings.delete_completed_files_too
         } else {
-            self.settings.delete_files_too
+            self.settings.delete_selected_files_too
         };
         if confirm || files {
             let unfinished_choice = gone
@@ -8199,7 +8199,7 @@ impl App {
                 self.settings.delete_completed_files_too = files;
             } else {
                 self.settings.confirm_delete = false;
-                self.settings.delete_files_too = files;
+                self.settings.delete_selected_files_too = files;
             }
         }
         self.dirty = true;
