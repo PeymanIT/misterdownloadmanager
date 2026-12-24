@@ -10,7 +10,7 @@ on:
   workflow_call:
     inputs:
       tag:
-        description: The release tag to build (vX.Y.Z)
+        description: The release tag to build (vX.Y.Z or vX.Y.Z.N)
         type: string
         required: true
       latest:
@@ -20,7 +20,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: The release tag to build (vX.Y.Z); its release must be published
+        description: The release tag to build (vX.Y.Z or vX.Y.Z.N); its release must be published
         type: string
         required: true
       latest:
@@ -45,8 +45,8 @@ jobs:
           TAG: ${{ inputs.tag }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::not a release tag (vX.Y.Z): $TAG"; exit 1
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(\.[1-9][0-9]{0,3})?$ ]]; then
+            echo "::error::not a release tag (vX.Y.Z or vX.Y.Z.N): $TAG"; exit 1
           fi
           state="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease --jq '"\(.isDraft) \(.isPrerelease)"')"
           if [ "$state" != "false false" ]; then
